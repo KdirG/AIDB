@@ -1,9 +1,5 @@
 import os
-import torch
 import re
-from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
-
-device = torch.device("cpu")
 
 class TranslatorAgent: # İsmini mimariye uygun güncelledik
     def __init__(self):
@@ -11,18 +7,22 @@ class TranslatorAgent: # İsmini mimariye uygun güncelledik
         self.tr_en_model_name = "Helsinki-NLP/opus-mt-tc-big-tr-en"
         self.tr_en_tokenizer = None
         self.tr_en_model = None
+        self.device = None
         if self.disabled:
             print("[Translator] DISABLE_LOCAL_TRANSLATOR=true -> Yerel PyTorch çeviri modeli devre dışı (hafif mod).")
             return
-        print(f"[{device}] Çeviri modeli yükleniyor...")
+        import torch
+        from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
+        self.device = torch.device("cpu")
+        print(f"[{self.device}] Çeviri modeli yükleniyor...")
         try:
             # Önce yerel önbellekten internetsiz (offline-safe) yükle
             self.tr_en_tokenizer = AutoTokenizer.from_pretrained(self.tr_en_model_name, local_files_only=True)
-            self.tr_en_model = AutoModelForSeq2SeqLM.from_pretrained(self.tr_en_model_name, local_files_only=True).to(device)
+            self.tr_en_model = AutoModelForSeq2SeqLM.from_pretrained(self.tr_en_model_name, local_files_only=True).to(self.device)
         except Exception:
             # Yerelde henüz indirilmemişse HuggingFace'ten indir
             self.tr_en_tokenizer = AutoTokenizer.from_pretrained(self.tr_en_model_name)
-            self.tr_en_model = AutoModelForSeq2SeqLM.from_pretrained(self.tr_en_model_name).to(device)
+            self.tr_en_model = AutoModelForSeq2SeqLM.from_pretrained(self.tr_en_model_name).to(self.device)
 
     def _extract_table_hint(self, text):
         pattern = r"(\w+)\s+tablo(sundaki|sunu|sunda|su|sundan|suna)"
@@ -41,7 +41,7 @@ class TranslatorAgent: # İsmini mimariye uygun güncelledik
         print(f"[Translator] Çeviri başlatılıyor: {raw_text}")
         
         # Senin mevcut çeviri mantığın
-        inputs = self.tr_en_tokenizer(raw_text, return_tensors="pt", padding=True).to(device)
+        inputs = self.tr_en_tokenizer(raw_text, return_tensors="pt", padding=True).to(self.device)
         outputs = self.tr_en_model.generate(**inputs)
         translated = self.tr_en_tokenizer.decode(outputs[0], skip_special_tokens=True)
         
