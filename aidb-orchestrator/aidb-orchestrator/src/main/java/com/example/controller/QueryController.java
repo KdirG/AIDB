@@ -4,8 +4,10 @@ import com.example.core.command.ConnectionCommand;
 import com.example.core.command.SqlQueryCommand;
 import com.example.database.entity.User;
 import com.example.database.entity.DatabaseEntity;
+import com.example.database.entity.SystemAiConfig;
 import com.example.database.repository.UserRepository;
 import com.example.database.repository.DatabaseRepository;
+import com.example.database.repository.SystemAiConfigRepository;
 import com.example.messaging.MessageProducer;
 import com.example.service.QueryService;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -41,6 +43,9 @@ public class QueryController {
     @Autowired
     private DatabaseRepository databaseRepository;
 
+    @Autowired
+    private SystemAiConfigRepository aiConfigRepository;
+
     @GetMapping("/databases/me")
     public ResponseEntity<?> getMyDatabases() {
         String username = SecurityContextHolder.getContext().getAuthentication().getName();
@@ -61,7 +66,7 @@ public class QueryController {
             DatabaseEntity selectedDb = databaseRepository.findById(command.getDbId())
                     .orElseThrow(() -> new RuntimeException("Seçilen veritabanı sistemde kayıtlı değil."));
 
-            boolean hasAccess = user.getAllowedDatabases().stream()
+            boolean hasAccess = role.contains("ADMIN") || user.getAllowedDatabases().stream()
                     .anyMatch(db -> db.getId().equals(selectedDb.getId()));
 
             if (!hasAccess) {
@@ -76,6 +81,24 @@ public class QueryController {
 
         command.setUserRole(role);
         command.setType("CONNECT");
+        messageProducer.sendCommand(command);
+        return ResponseEntity.ok(Map.of("requestId", command.getRequestId(), "status", "PENDING"));
+    }
+
+    @PostMapping("/drivers/status")
+    public ResponseEntity<?> getDriverStatus() {
+        ConnectionCommand command = new ConnectionCommand();
+        command.setType("DRIVER_STATUS");
+        messageProducer.sendCommand(command);
+        return ResponseEntity.ok(Map.of("requestId", command.getRequestId(), "status", "PENDING"));
+    }
+
+    @PostMapping("/drivers/install")
+    public ResponseEntity<?> installDriver(@RequestBody Map<String, String> payload) {
+        String dbType = payload.getOrDefault("dbType", "");
+        ConnectionCommand command = new ConnectionCommand();
+        command.setType("INSTALL_DRIVER");
+        command.setDbType(dbType);
         messageProducer.sendCommand(command);
         return ResponseEntity.ok(Map.of("requestId", command.getRequestId(), "status", "PENDING"));
     }
@@ -113,14 +136,20 @@ public class QueryController {
             // 4. Komutu Zenginleştir (Python Worker için gerekli bilgiler)
             command.setConnectionUrl(selectedDb.getConnectionUrl()); // Python'un bağlanacağı URL
             command.setTargetDbType(selectedDb.getDbType()); // "mssql" veya "postgresql"
-            command.setSandbox(selectedDb.isSandbox()); // ✨ YENİ: Sandbox bilgisi
         }
 
         command.setUserRole(role);
         command.setAllowDdl(user.isCanModify()); // Admin panelinden gelen DML/DDL izni
         command.setType("QUERY");
 
-        System.out.println("[AIDB-LOG] Sorgu Yönlendiriliyor: " + command.getRawPrompt() + " | Hedef DB: " + (command.getDbId() != null ? command.getDbId() : "Manuel(Admin)"));
+        // Admin tarafından belirlenen aktif AI model yapılandırmasını sunucu tarafında zorunlu uygula
+        SystemAiConfig activeAi = aiConfigRepository.findFirstByActiveTrue().orElseGet(SystemAiConfig::new);
+        command.setLlmProvider(activeAi.getProvider());
+        command.setLlmModel(activeAi.getModelName());
+        command.setLlmBaseUrl(activeAi.getBaseUrl() != null ? activeAi.getBaseUrl() : "");
+        command.setLlmApiKey(activeAi.getApiKey() != null ? activeAi.getApiKey() : "");
+
+        System.out.println("[AIDB-LOG] Sorgu Yönlendiriliyor: " + command.getRawPrompt() + " | Model: " + activeAi.getProvider() + "/" + activeAi.getModelName());
 
         // 5. Mesajı Redis'e fırlat
         messageProducer.sendCommand(command);
@@ -217,8 +246,12 @@ public class QueryController {
                 Object pkValue = rowData.get(pkColumn);
                 if (pkValue == null) throw new RuntimeException("Primary Key değeri eksik.");
 
-                // 4. PreparedStatement İnşası (SQL Injection İmkansız)
-                StringBuilder sqlBuilder = new StringBuilder("UPDATE [" + tableName + "] SET ");
+                // 4. PreparedStatement İnşası (SQL Injection İmkansız, Çoklu DB Quoting)
+                String dbTypeLower = selectedDb.getDbType() != null ? selectedDb.getDbType().toLowerCase() : "mssql";
+                String qStart = dbTypeLower.contains("mysql") ? "`" : (dbTypeLower.contains("postgres") || dbTypeLower.contains("oracle") || dbTypeLower.contains("firebird")) ? "\"" : "[";
+                String qEnd = dbTypeLower.contains("mysql") ? "`" : (dbTypeLower.contains("postgres") || dbTypeLower.contains("oracle") || dbTypeLower.contains("firebird")) ? "\"" : "]";
+
+                StringBuilder sqlBuilder = new StringBuilder("UPDATE " + qStart + tableName + qEnd + " SET ");
                 List<String> keys = new java.util.ArrayList<>();
                 
                 for (String key : rowData.keySet()) {
@@ -226,12 +259,12 @@ public class QueryController {
                         continue;
                     }
                     keys.add(key);
-                    sqlBuilder.append("[").append(key).append("] = ?, ");
+                    sqlBuilder.append(qStart).append(key).append(qEnd).append(" = ?, ");
                 }
                 
                 // Son virgülü sil
                 sqlBuilder.setLength(sqlBuilder.length() - 2);
-                sqlBuilder.append(" WHERE [").append(pkColumn).append("] = ?");
+                sqlBuilder.append(" WHERE ").append(qStart).append(pkColumn).append(qEnd).append(" = ?");
 
                 System.out.println("[Native Recovery] Executing: " + sqlBuilder.toString());
 
@@ -294,5 +327,19 @@ public class QueryController {
             return ResponseEntity.status(HttpStatus.FORBIDDEN)
                     .body(Map.of("error", "Bu işlem için yetkiniz yok veya işlem zaten iptal edilmiş."));
         }
+    }
+
+    @PostMapping("/query/cancel/{requestId}")
+    public ResponseEntity<?> cancelRunningQuery(@PathVariable String requestId) {
+        if (requestId == null || requestId.trim().isEmpty()) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Geçersiz requestId."));
+        }
+        String username = SecurityContextHolder.getContext().getAuthentication().getName();
+        System.out.println("[AIDB-CANCEL] Kullanıcı sorguyu durdurdu: " + username + " | ID: " + requestId);
+
+        queryService.cancelRunningQuery(requestId);
+        SseController.completeAndRemove(requestId);
+
+        return ResponseEntity.ok(Map.of("requestId", requestId, "status", "CANCELLED"));
     }
 }

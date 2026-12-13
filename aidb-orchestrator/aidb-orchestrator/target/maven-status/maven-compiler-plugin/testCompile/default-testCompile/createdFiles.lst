@@ -1,1 +1,3 @@
 com\example\BasicApplicationTests.class
+com\example\database\converter\CryptoConverterTest.class
+com\example\controller\JwtAndSecurityIntegrationTest.class

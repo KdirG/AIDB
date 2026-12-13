@@ -1,8 +1,10 @@
 'use client'
 import { useState, useEffect } from 'react'
-import { X, ShieldCheck, Database, Plus, CheckCircle2, AlertCircle, HardDrive, KeyRound, UserMinus, ShieldAlert } from 'lucide-react'
+import { X, ShieldCheck, Database, Plus, CheckCircle2, AlertCircle, HardDrive, KeyRound, UserMinus, ShieldAlert, Cpu, Save } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useI18n } from '@/lib/i18n-context'
+import { API_ENDPOINT } from '@/lib/config'
+import { DbBrandIcon } from './db-icons'
 
 interface AdminPanelProps {
   isOpen: boolean
@@ -10,11 +12,49 @@ interface AdminPanelProps {
 }
 
 export function AdminPanel({ isOpen, onClose }: AdminPanelProps) {
-  const { t } = useI18n()
+  const { t, language } = useI18n()
+  const isTr = language === 'tr'
   const [users, setUsers] = useState([])
   const [allDbs, setAllDbs] = useState([])
-  const [newDb, setNewDb] = useState({ databaseName: '', connectionUrl: '', dbType: 'mssql', isSandbox: false })
+  const [newDb, setNewDb] = useState({ databaseName: '', connectionUrl: '', dbType: 'mssql' })
   const [status, setStatus] = useState({ type: '', msg: '' })
+  const [aiProfiles, setAiProfiles] = useState<any[]>([])
+  const [aiConfig, setAiConfig] = useState({
+    profileName: '',
+    provider: 'ollama',
+    modelName: 'qwen2.5-coder:latest',
+    baseUrl: 'http://localhost:11434',
+    apiKey: '',
+  })
+  const [isSavingAi, setIsSavingAi] = useState(false)
+
+  const AI_PRESETS: Record<string, { label: string; baseUrl: string; models: string[] }> = {
+    ollama: {
+      label: isTr ? 'Yerel Ollama' : 'Local Ollama',
+      baseUrl: 'http://localhost:11434',
+      models: ['qwen2.5-coder:latest', 'qwen2.5-coder:3b', 'qwen2.5-coder:7b', 'qwen2.5-coder:14b'],
+    },
+    gemini: {
+      label: 'Google Gemini (OpenAI API)',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai/',
+      models: ['gemini-2.5-flash', 'gemini-2.5-pro'],
+    },
+    openai: {
+      label: 'OpenAI',
+      baseUrl: 'https://api.openai.com/v1',
+      models: ['gpt-4o-mini', 'gpt-4o'],
+    },
+    groq: {
+      label: 'Groq',
+      baseUrl: 'https://api.groq.com/openai/v1',
+      models: ['llama-3.3-70b-versatile', 'qwen-2.5-coder-32b'],
+    },
+    custom: {
+      label: isTr ? 'Özel OpenAI-Uyumlu API' : 'Custom OpenAI-Compatible API',
+      baseUrl: '',
+      models: [],
+    },
+  }
   const [dbFields, setDbFields] = useState({
     host: 'localhost',
     port: '1433',
@@ -27,11 +67,20 @@ export function AdminPanel({ isOpen, onClose }: AdminPanelProps) {
   useEffect(() => {
     if (newDb.dbType === 'mssql') setDbFields(f => ({...f, port: '1433'}))
     if (newDb.dbType === 'postgresql') setDbFields(f => ({...f, port: '5432'}))
+    if (newDb.dbType === 'mysql') setDbFields(f => ({...f, port: '3306'}))
+    if (newDb.dbType === 'oracle') setDbFields(f => ({...f, port: '1521'}))
+    if (newDb.dbType === 'firebird') setDbFields(f => ({...f, port: '3050'}))
   }, [newDb.dbType])
 
   const buildJdbcUrl = () => {
     if (newDb.dbType === 'mssql') {
       return `jdbc:sqlserver://${dbFields.host}:${dbFields.port};databaseName=${dbFields.dbName};user=${dbFields.username};password=${dbFields.password};encrypt=true;trustServerCertificate=true;`
+    } else if (newDb.dbType === 'mysql') {
+      return `jdbc:mysql://${dbFields.host}:${dbFields.port}/${dbFields.dbName}?user=${dbFields.username}&password=${dbFields.password}`
+    } else if (newDb.dbType === 'oracle') {
+      return `jdbc:oracle:thin:@//${dbFields.host}:${dbFields.port}/${dbFields.dbName}?user=${dbFields.username}&password=${dbFields.password}`
+    } else if (newDb.dbType === 'firebird') {
+      return `jdbc:firebirdsql://${dbFields.host}:${dbFields.port}/${dbFields.dbName}?user=${dbFields.username}&password=${dbFields.password}`
     } else {
       return `jdbc:postgresql://${dbFields.host}:${dbFields.port}/${dbFields.dbName}?user=${dbFields.username}&password=${dbFields.password}`
     }
@@ -42,11 +91,11 @@ export function AdminPanel({ isOpen, onClose }: AdminPanelProps) {
       ...newDb,
       connectionUrl: buildJdbcUrl()
     }
-    const res = await fetchWithAuth('http://localhost:8089/api/admin/databases', { method: 'POST', body: JSON.stringify(finalDb) })
+    const res = await fetchWithAuth(`${API_ENDPOINT}/api/admin/databases`, { method: 'POST', body: JSON.stringify(finalDb) })
     if (res.ok) { 
       setStatus({type:'success', msg: t.admin.successMsg}); 
       loadData(); 
-      setNewDb({ databaseName: '', connectionUrl: '', dbType: 'mssql', isSandbox: false });
+      setNewDb({ databaseName: '', connectionUrl: '', dbType: 'mssql' });
       setDbFields({ host: 'localhost', port: '1433', dbName: '', username: '', password: '' });
     }
   }
@@ -65,16 +114,78 @@ export function AdminPanel({ isOpen, onClose }: AdminPanelProps) {
 
   const loadData = async () => {
     try {
-      const [u, d] = await Promise.all([
-        fetchWithAuth('http://localhost:8089/api/admin/users'), 
-        fetchWithAuth('http://localhost:8089/api/admin/databases')
+      const [u, d, aiList] = await Promise.all([
+        fetchWithAuth(`${API_ENDPOINT}/api/admin/users`), 
+        fetchWithAuth(`${API_ENDPOINT}/api/admin/databases`),
+        fetchWithAuth(`${API_ENDPOINT}/api/admin/ai-configs`),
       ])
       if (u.ok && d.ok) { 
         setUsers(await u.json()); 
         setAllDbs(await d.json()); 
       }
+      if (aiList.ok) {
+        setAiProfiles(await aiList.json());
+      }
     } catch (err) {
       console.error("Veri yükleme hatası:", err);
+    }
+  }
+
+  const handleAddAiProfile = async () => {
+    setIsSavingAi(true)
+    try {
+      const res = await fetchWithAuth(`${API_ENDPOINT}/api/admin/ai-configs`, {
+        method: 'POST',
+        body: JSON.stringify({
+          profileName: aiConfig.profileName,
+          provider: aiConfig.provider,
+          modelName: aiConfig.modelName,
+          baseUrl: aiConfig.baseUrl,
+          apiKey: aiConfig.apiKey,
+          activate: true,
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (res.ok) {
+        setAiConfig({
+          profileName: '',
+          provider: 'ollama',
+          modelName: 'qwen2.5-coder:latest',
+          baseUrl: 'http://localhost:11434',
+          apiKey: '',
+        })
+        setStatus({
+          type: 'success',
+          msg: isTr
+            ? `Model profili eklendi ve aktif edildi: ${data.profileName}`
+            : `Model profile added and activated: ${data.profileName}`,
+        })
+        loadData()
+      } else {
+        setStatus({ type: 'error', msg: data.error || (isTr ? 'Profil eklenemedi.' : 'Failed to add profile.') })
+      }
+    } finally {
+      setIsSavingAi(false)
+    }
+  }
+
+  const handleActivateAiProfile = async (id: number) => {
+    const res = await fetchWithAuth(`${API_ENDPOINT}/api/admin/ai-configs/${id}/activate`, { method: 'POST' })
+    if (res.ok) {
+      const activated = await res.json()
+      setStatus({
+        type: 'success',
+        msg: isTr ? `Aktif model değiştirildi: ${activated.profileName}` : `Active model switched to: ${activated.profileName}`,
+      })
+      loadData()
+    }
+  }
+
+  const handleDeleteAiProfile = async (id: number) => {
+    const res = await fetchWithAuth(`${API_ENDPOINT}/api/admin/ai-configs/${id}`, { method: 'DELETE' })
+    if (res.ok) {
+      setStatus({ type: 'success', msg: isTr ? 'Model profili silindi.' : 'Model profile deleted.' })
+      loadData()
     }
   }
 
@@ -82,7 +193,7 @@ export function AdminPanel({ isOpen, onClose }: AdminPanelProps) {
 
   const handleAssignDb = async (userId: number, dbId: string) => {
     if (!dbId) return
-    const res = await fetchWithAuth(`http://localhost:8089/api/admin/users/${userId}/assign-db/${dbId}`, { method: 'POST' })
+    const res = await fetchWithAuth(`${API_ENDPOINT}/api/admin/users/${userId}/assign-db/${dbId}`, { method: 'POST' })
     if (res.ok) {
         setStatus({type: 'success', msg: t.admin.accessGranted});
         loadData();
@@ -90,7 +201,7 @@ export function AdminPanel({ isOpen, onClose }: AdminPanelProps) {
   }
 
   const handleRevokeDb = async (userId: number, dbId: string) => {
-    const res = await fetchWithAuth(`http://localhost:8089/api/admin/users/${userId}/revoke-db/${dbId}`, { method: 'POST' })
+    const res = await fetchWithAuth(`${API_ENDPOINT}/api/admin/users/${userId}/revoke-db/${dbId}`, { method: 'POST' })
     if (res.ok) {
         setStatus({type: 'success', msg: t.admin.accessRevoked});
         loadData();
@@ -99,7 +210,7 @@ export function AdminPanel({ isOpen, onClose }: AdminPanelProps) {
 
   const handleDeleteDb = async (dbId: string) => {
     if (!confirm(t.admin.confirmDelete)) return;
-    const res = await fetchWithAuth(`http://localhost:8089/api/admin/databases/${dbId}`, { method: 'DELETE' })
+    const res = await fetchWithAuth(`${API_ENDPOINT}/api/admin/databases/${dbId}`, { method: 'DELETE' })
     if (res.ok) { 
         setStatus({type:'success', msg: t.admin.deletedMsg}); 
         loadData(); 
@@ -107,7 +218,7 @@ export function AdminPanel({ isOpen, onClose }: AdminPanelProps) {
   }
 
   const handleToggleModify = async (userId: number) => {
-    const res = await fetchWithAuth(`http://localhost:8089/api/admin/users/${userId}/toggle-modify`, { method: 'POST' })
+    const res = await fetchWithAuth(`${API_ENDPOINT}/api/admin/users/${userId}/toggle-modify`, { method: 'POST' })
     if (res.ok) loadData();
   }
 
@@ -143,6 +254,187 @@ export function AdminPanel({ isOpen, onClose }: AdminPanelProps) {
           )}
 
           <section className="space-y-6">
+             <div className="flex items-end justify-between gap-4 border-b border-border/80 pb-3">
+               <div className="flex items-center gap-3">
+                 <Cpu className="w-6 h-6 text-primary" />
+                 <h3 className="text-2xl font-black uppercase tracking-tight text-foreground/90">
+                   {isTr ? 'Yapay Zeka Model Yönetimi' : 'AI Model Management'}
+                 </h3>
+               </div>
+             </div>
+
+             {/* Kayıtlı AI Profilleri Listesi (Tek Tıkla Geçiş) */}
+             {aiProfiles.length > 0 && (
+               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                 {aiProfiles.map((prof: any) => (
+                   <div
+                     key={prof.id}
+                     className={cn(
+                       'p-4 rounded-2xl border-2 flex flex-col justify-between gap-3 transition-all',
+                       prof.active
+                         ? 'bg-primary/5 border-primary shadow-md'
+                         : 'bg-card border-border/50 hover:border-primary/40'
+                     )}
+                   >
+                     <div className="flex items-start justify-between gap-2">
+                       <div className="min-w-0">
+                         <div className="font-black text-sm text-foreground truncate">{prof.profileName}</div>
+                         <div className="text-[11px] font-mono text-muted-foreground truncate mt-0.5">
+                           {prof.provider} / {prof.modelName}
+                         </div>
+                       </div>
+                       <button
+                         type="button"
+                         onClick={() => handleDeleteAiProfile(prof.id)}
+                         className="w-7 h-7 flex items-center justify-center rounded-lg border border-border/50 text-muted-foreground hover:text-destructive hover:border-destructive/50 transition-colors shrink-0 cursor-pointer"
+                         title={isTr ? 'Profili Sil' : 'Delete Profile'}
+                       >
+                         <X className="w-3.5 h-3.5" />
+                       </button>
+                     </div>
+
+                     <div className="flex items-center justify-between pt-1">
+                       <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded bg-secondary text-muted-foreground">
+                         {prof.provider}
+                       </span>
+                       {prof.active ? (
+                         <span className="text-[10px] font-black uppercase tracking-widest px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-500 border border-emerald-500/30">
+                           {isTr ? 'Aktif' : 'Active'}
+                         </span>
+                       ) : (
+                         <button
+                           type="button"
+                           onClick={() => handleActivateAiProfile(prof.id)}
+                           className="text-[10px] font-black uppercase tracking-widest px-3 py-1 rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 transition-colors cursor-pointer"
+                         >
+                           {isTr ? 'Aktif Yap' : 'Set Active'}
+                         </button>
+                       )}
+                     </div>
+                   </div>
+                 ))}
+               </div>
+             )}
+
+             {/* Yeni API / Model Profili Ekleme Formu */}
+             <div className="bg-gradient-to-r from-card to-secondary/30 p-6 md:p-8 rounded-[2rem] border border-border/50 shadow-lg space-y-6">
+               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5">
+                 <div className="space-y-2">
+                   <label className="text-[10px] font-black uppercase tracking-widest text-muted-foreground">
+                     {isTr ? 'Profil Adı' : 'Profile Name'}
+                   </label>
+                   <input
+                     value={aiConfig.profileName}
+                     onChange={(e) => setAiConfig((prev) => ({ ...prev, profileName: e.target.value }))}
+                     placeholder={isTr ? 'Örn: Gemini Flash' : 'e.g. Gemini Flash'}
+                     className="w-full h-[52px] bg-background/50 border-2 border-border/50 px-4 rounded-2xl text-sm font-bold focus:border-primary outline-none"
+                   />
+                 </div>
+
+                 <div className="space-y-2">
+                   <label className="text-[10px] font-black uppercase tracking-widest text-muted-foreground">
+                     {isTr ? 'Sağlayıcı' : 'Provider'}
+                   </label>
+                   <select
+                     value={aiConfig.provider}
+                     onChange={(e) => {
+                       const prov = e.target.value
+                       const preset = AI_PRESETS[prov]
+                       setAiConfig((prev) => ({
+                         ...prev,
+                         provider: prov,
+                         baseUrl: preset?.baseUrl ?? prev.baseUrl,
+                         modelName: preset?.models?.[0] || prev.modelName,
+                       }))
+                     }}
+                     className="w-full h-[52px] bg-background/50 border-2 border-border/50 px-4 rounded-2xl text-sm font-bold focus:border-primary outline-none cursor-pointer"
+                   >
+                     {Object.entries(AI_PRESETS).map(([key, info]) => (
+                       <option key={key} value={key}>{info.label}</option>
+                     ))}
+                   </select>
+                 </div>
+
+                 <div className="space-y-2">
+                   <label className="text-[10px] font-black uppercase tracking-widest text-muted-foreground">
+                     {isTr ? 'Model Adı' : 'Model Name'}
+                   </label>
+                   <input
+                     value={aiConfig.modelName}
+                     onChange={(e) => setAiConfig((prev) => ({ ...prev, modelName: e.target.value }))}
+                     placeholder="qwen2.5-coder:latest"
+                     className="w-full h-[52px] bg-background/50 border-2 border-border/50 px-4 rounded-2xl text-sm font-bold focus:border-primary outline-none"
+                   />
+                 </div>
+
+                 <div className="space-y-2">
+                   <label className="text-[10px] font-black uppercase tracking-widest text-muted-foreground">
+                     {isTr ? 'API Endpoint / Base URL' : 'API Endpoint / Base URL'}
+                   </label>
+                   <input
+                     value={aiConfig.baseUrl}
+                     onChange={(e) => setAiConfig((prev) => ({ ...prev, baseUrl: e.target.value }))}
+                     placeholder="http://localhost:11434"
+                     className="w-full h-[52px] bg-background/50 border-2 border-border/50 px-4 rounded-2xl text-sm font-bold focus:border-primary outline-none"
+                   />
+                 </div>
+               </div>
+
+               {AI_PRESETS[aiConfig.provider]?.models?.length > 0 && (
+                 <div className="flex flex-wrap items-center gap-2">
+                   <span className="text-[10px] font-black uppercase tracking-widest text-muted-foreground mr-1">
+                     {isTr ? 'Hızlı Seçim:' : 'Quick Select:'}
+                   </span>
+                   {AI_PRESETS[aiConfig.provider].models.map((m) => (
+                     <button
+                       key={m}
+                       type="button"
+                       onClick={() => setAiConfig((prev) => ({ ...prev, modelName: m }))}
+                       className={cn(
+                         'px-3 py-1.5 rounded-xl text-xs font-bold border transition-all cursor-pointer',
+                         aiConfig.modelName === m
+                           ? 'bg-primary text-primary-foreground border-primary'
+                           : 'bg-background/60 text-muted-foreground border-border hover:border-primary/40'
+                       )}
+                     >
+                       {m}
+                     </button>
+                   ))}
+                 </div>
+               )}
+
+               {aiConfig.provider !== 'ollama' && (
+                 <div className="space-y-2 pt-2 border-t border-border/40">
+                   <label className="text-[10px] font-black uppercase tracking-widest text-muted-foreground">
+                     {isTr ? 'API Anahtarı' : 'API Key'}
+                   </label>
+                   <input
+                     type="password"
+                     value={aiConfig.apiKey}
+                     onChange={(e) => setAiConfig((prev) => ({ ...prev, apiKey: e.target.value }))}
+                     placeholder="sk-... / AIza... / gsk_..."
+                     className="w-full h-[52px] bg-background/50 border-2 border-border/50 px-4 rounded-2xl text-sm font-bold focus:border-primary outline-none"
+                   />
+                 </div>
+               )}
+
+               <div className="flex justify-end pt-2">
+                 <button
+                   type="button"
+                   onClick={handleAddAiProfile}
+                   disabled={isSavingAi}
+                   className="px-6 py-3 rounded-2xl bg-primary text-primary-foreground text-xs font-black uppercase tracking-widest flex items-center gap-2 hover:bg-primary/90 disabled:opacity-50 transition-all cursor-pointer shadow-lg shadow-primary/20"
+                 >
+                   <Plus className="w-4 h-4" />
+                   {isSavingAi
+                     ? (isTr ? 'Ekleniyor...' : 'Adding...')
+                     : (isTr ? 'Profili Ekle ve Aktif Yap' : 'Add & Activate Profile')}
+                 </button>
+               </div>
+             </div>
+          </section>
+
+          <section className="space-y-6 pt-8 border-t-2 border-border/50">
              <div className="flex items-end gap-4 border-b border-border/80 pb-3">
                <h3 className="text-2xl font-black uppercase tracking-tight text-foreground/90">{t.admin.integration}</h3>
              </div>
@@ -159,10 +451,18 @@ export function AdminPanel({ isOpen, onClose }: AdminPanelProps) {
 
                   <div className="space-y-3">
                     <label className="text-[10px] font-black uppercase tracking-widest text-muted-foreground">{t.admin.tech}</label>
-                    <select className="w-full h-[56px] bg-background/50 border-2 border-border/50 px-4 rounded-2xl text-sm font-bold focus:border-primary outline-none cursor-pointer" value={newDb.dbType} onChange={e => setNewDb({...newDb, dbType: e.target.value})}>
-                        <option value="mssql">MSSQL (SQL Server)</option>
-                        <option value="postgresql">PostgreSQL</option>
-                    </select>
+                    <div className="relative flex items-center">
+                      <div className="pointer-events-none absolute left-3.5">
+                        <DbBrandIcon type={newDb.dbType} className="w-6 h-6" />
+                      </div>
+                      <select className="w-full h-[56px] bg-background/50 border-2 border-border/50 pl-12 pr-4 rounded-2xl text-sm font-bold focus:border-primary outline-none cursor-pointer" value={newDb.dbType} onChange={e => setNewDb({...newDb, dbType: e.target.value})}>
+                          <option value="mssql">MSSQL (SQL Server)</option>
+                          <option value="postgresql">PostgreSQL</option>
+                          <option value="mysql">MySQL</option>
+                          <option value="oracle">Oracle</option>
+                          <option value="firebird">Firebird</option>
+                      </select>
+                    </div>
                   </div>
 
                   <div className="space-y-3">
@@ -213,7 +513,7 @@ export function AdminPanel({ isOpen, onClose }: AdminPanelProps) {
                     <div key={db.id} className="group relative bg-card border-2 p-5 rounded-3xl flex items-center justify-between gap-4 transition-all duration-300 hover:-translate-y-1 overflow-hidden z-10 border-border/40">
                       <div className="flex items-center gap-4">
                         <div className="w-12 h-12 rounded-xl bg-secondary flex items-center justify-center transition-colors group-hover:text-primary">
-                          <Database className="w-6 h-6" />
+                          <DbBrandIcon type={db.dbType} className="w-7 h-7" />
                         </div>
                          <div className="flex flex-col">
                            <span className="text-base font-black tracking-tight flex items-center gap-2">

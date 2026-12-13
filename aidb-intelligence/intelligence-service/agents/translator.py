@@ -1,3 +1,4 @@
+import os
 import torch
 import re
 from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
@@ -6,10 +7,22 @@ device = torch.device("cpu")
 
 class TranslatorAgent: # İsmini mimariye uygun güncelledik
     def __init__(self):
+        self.disabled = os.environ.get("DISABLE_LOCAL_TRANSLATOR", "false").lower() in ("1", "true", "yes")
         self.tr_en_model_name = "Helsinki-NLP/opus-mt-tc-big-tr-en"
+        self.tr_en_tokenizer = None
+        self.tr_en_model = None
+        if self.disabled:
+            print("[Translator] DISABLE_LOCAL_TRANSLATOR=true -> Yerel PyTorch çeviri modeli devre dışı (hafif mod).")
+            return
         print(f"[{device}] Çeviri modeli yükleniyor...")
-        self.tr_en_tokenizer = AutoTokenizer.from_pretrained(self.tr_en_model_name)
-        self.tr_en_model = AutoModelForSeq2SeqLM.from_pretrained(self.tr_en_model_name).to(device)
+        try:
+            # Önce yerel önbellekten internetsiz (offline-safe) yükle
+            self.tr_en_tokenizer = AutoTokenizer.from_pretrained(self.tr_en_model_name, local_files_only=True)
+            self.tr_en_model = AutoModelForSeq2SeqLM.from_pretrained(self.tr_en_model_name, local_files_only=True).to(device)
+        except Exception:
+            # Yerelde henüz indirilmemişse HuggingFace'ten indir
+            self.tr_en_tokenizer = AutoTokenizer.from_pretrained(self.tr_en_model_name)
+            self.tr_en_model = AutoModelForSeq2SeqLM.from_pretrained(self.tr_en_model_name).to(device)
 
     def _extract_table_hint(self, text):
         pattern = r"(\w+)\s+tablo(sundaki|sunu|sunda|su|sundan|suna)"
@@ -22,6 +35,9 @@ class TranslatorAgent: # İsmini mimariye uygun güncelledik
     def process(self, command_data):
         """Chain of Responsibility halkası"""
         raw_text = command_data.get("rawPrompt", "")
+        if self.disabled or self.tr_en_model is None or self.tr_en_tokenizer is None:
+            command_data["englishPrompt"] = raw_text
+            return command_data
         print(f"[Translator] Çeviri başlatılıyor: {raw_text}")
         
         # Senin mevcut çeviri mantığın

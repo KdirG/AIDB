@@ -1,5 +1,6 @@
 package com.example.messaging;
 
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Configuration;
 import redis.embedded.RedisServer;
 
@@ -10,9 +11,10 @@ import java.io.IOException;
 /**
  * AIDB SIDECAR: Embedded Redis Yapılandırması
  * Bu sınıf sayesinde projenin çalışması için dışarıdan Docker veya manuel Redis başlatılmasına gerek kalmaz.
- * Spring Boot başladığında Redis 6379 portunda otomatik olarak ayağa kalkar.
+ * Docker ortamında AIDB_REDIS_EMBEDDED=false (aidb.redis.embedded=false) ile devre dışı bırakılabilir.
  */
 @Configuration
+@ConditionalOnProperty(name = "aidb.redis.embedded", havingValue = "true", matchIfMissing = true)
 public class EmbeddedRedisConfig {
 
     private RedisServer redisServer;

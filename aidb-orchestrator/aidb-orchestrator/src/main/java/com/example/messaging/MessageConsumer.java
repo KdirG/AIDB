@@ -11,6 +11,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.connection.Message;
 import org.springframework.data.redis.connection.MessageListener;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import java.time.LocalDateTime;
 
@@ -28,6 +29,9 @@ public class MessageConsumer implements MessageListener {
     @Autowired
     private ProfilerService profilerService;
 
+    @Autowired
+    private StringRedisTemplate redisTemplate;
+
     @Override
     public void onMessage(Message message, byte[] pattern) {
         try {
@@ -39,6 +43,12 @@ public class MessageConsumer implements MessageListener {
             String type = rootNode.path("type").asText();
 
             if (requestId == null || requestId.isEmpty()) return;
+
+            // İptal edilmiş bir isteğin geç gelen yanıtını işleme alma
+            if (Boolean.TRUE.equals(redisTemplate.hasKey("aidb_cancel:" + requestId))) {
+                System.out.println("[Java Consumer] İptal edilmiş isteğin yanıtı yoksayıldı: " + requestId);
+                return;
+            }
 
             // ✨ ÖNCELİKLİ LOGLAMA: Başarılı AI Sorgusunu En Tepeye Yaz ✨
             if ("SUCCESS".equals(status)) {

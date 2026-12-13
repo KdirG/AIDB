@@ -1,8 +1,11 @@
 C:\KADIR\AIDB-Project\aidb-orchestrator\aidb-orchestrator\src\main\java\com\example\auth\JwtUtils.java
 C:\KADIR\AIDB-Project\aidb-orchestrator\aidb-orchestrator\src\main\java\com\example\controller\DbStorageController.java
 C:\KADIR\AIDB-Project\aidb-orchestrator\aidb-orchestrator\src\main\java\com\example\core\command\ConnectionCommand.java
+C:\KADIR\AIDB-Project\aidb-orchestrator\aidb-orchestrator\src\main\java\com\example\database\converter\CryptoConverter.java
+C:\KADIR\AIDB-Project\aidb-orchestrator\aidb-orchestrator\src\main\java\com\example\database\entity\SystemAiConfig.java
 C:\KADIR\AIDB-Project\aidb-orchestrator\aidb-orchestrator\src\main\java\com\example\core\command\SqlQueryCommand.java
 C:\KADIR\AIDB-Project\aidb-orchestrator\aidb-orchestrator\src\main\java\com\example\core\orchestrator\config\WebConfig.java
+C:\KADIR\AIDB-Project\aidb-orchestrator\aidb-orchestrator\src\main\java\com\example\controller\AiConfigController.java
 C:\KADIR\AIDB-Project\aidb-orchestrator\aidb-orchestrator\src\main\java\com\example\database\repository\UserRepository.java
 C:\KADIR\AIDB-Project\aidb-orchestrator\aidb-orchestrator\src\main\java\com\example\api\TestController.java
 C:\KADIR\AIDB-Project\aidb-orchestrator\aidb-orchestrator\src\main\java\com\example\api\QueryRequest.java
@@ -13,6 +16,7 @@ C:\KADIR\AIDB-Project\aidb-orchestrator\aidb-orchestrator\src\main\java\com\exam
 C:\KADIR\AIDB-Project\aidb-orchestrator\aidb-orchestrator\src\main\java\com\example\messaging\EmbeddedRedisConfig.java
 C:\KADIR\AIDB-Project\aidb-orchestrator\aidb-orchestrator\src\main\java\com\example\core\command\AskCommand.java
 C:\KADIR\AIDB-Project\aidb-orchestrator\aidb-orchestrator\src\main\java\com\example\database\entity\ERole.java
+C:\KADIR\AIDB-Project\aidb-orchestrator\aidb-orchestrator\src\main\java\com\example\database\repository\SystemAiConfigRepository.java
 C:\KADIR\AIDB-Project\aidb-orchestrator\aidb-orchestrator\src\main\java\com\example\controller\AdminController.java
 C:\KADIR\AIDB-Project\aidb-orchestrator\aidb-orchestrator\src\main\java\com\example\controller\ProfilerController.java
 C:\KADIR\AIDB-Project\aidb-orchestrator\aidb-orchestrator\src\main\java\com\example\core\orchestrator\config\RedisConfig.java

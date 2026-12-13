@@ -13,7 +13,6 @@ public class AskCommand extends BaseCommand {
     private String prompt;              // Kullanıcının ham sorusu
     private String dbType;              // "mssql", "postgresql"
     private boolean useSmartMode;       // refiner.py devreye girsin mi?
-    private List<String> businessRules = new ArrayList<>(); // Kurumsal kısıtlar
     
     // Güvenlik (RBAC) Katmanı Metadataları
     private List<String> blacklistedTables = new ArrayList<>();
@@ -50,14 +49,6 @@ public class AskCommand extends BaseCommand {
         this.useSmartMode = useSmartMode;
     }
 
-    public List<String> getBusinessRules() {
-        return businessRules;
-    }
-
-    public void setBusinessRules(List<String> businessRules) {
-        this.businessRules = businessRules;
-    }
-
     public List<String> getBlacklistedTables() {
         return blacklistedTables;
     }
@@ -86,13 +77,12 @@ public class AskCommand extends BaseCommand {
                ddlBlocked == that.ddlBlocked && 
                Objects.equals(prompt, that.prompt) && 
                Objects.equals(dbType, that.dbType) && 
-               Objects.equals(businessRules, that.businessRules) && 
                Objects.equals(blacklistedTables, that.blacklistedTables);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), prompt, dbType, useSmartMode, businessRules, blacklistedTables, ddlBlocked);
+        return Objects.hash(super.hashCode(), prompt, dbType, useSmartMode, blacklistedTables, ddlBlocked);
     }
 
     @Override

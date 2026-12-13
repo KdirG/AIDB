@@ -3,12 +3,15 @@
 import { useState } from 'react'
 import { ChevronDown, ChevronUp, Copy, Check, Terminal } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { useI18n } from '@/lib/i18n-context'
 
 interface SqlTerminalProps {
   sql: string
 }
 
 export function SqlTerminal({ sql }: SqlTerminalProps) {
+  const { language } = useI18n()
+  const isTr = language === 'tr'
   const [isExpanded, setIsExpanded] = useState(true)
   const [copied, setCopied] = useState(false)
 
@@ -40,7 +43,7 @@ export function SqlTerminal({ sql }: SqlTerminalProps) {
       >
         <div className="flex items-center gap-2 text-muted-foreground">
           <Terminal className="w-4 h-4" />
-          <span className="font-medium">SQL Sorgusu</span>
+          <span className="font-medium">{isTr ? 'SQL Sorgusu' : 'SQL Query'}</span>
         </div>
         {isExpanded ? (
           <ChevronUp className="w-4 h-4 text-muted-foreground" />
@@ -52,11 +55,11 @@ export function SqlTerminal({ sql }: SqlTerminalProps) {
       <div
         className={cn(
           'overflow-hidden transition-all duration-200',
-          isExpanded ? 'max-h-96' : 'max-h-0'
+          isExpanded ? 'max-h-[420px]' : 'max-h-0'
         )}
       >
         <div className="relative">
-          <pre className="p-4 text-sm font-mono overflow-x-auto bg-background/50 border-t border-border">
+          <pre className="p-4 pr-12 text-sm font-mono max-h-96 overflow-y-auto overflow-x-auto custom-scrollbar bg-background/50 border-t border-border">
             <code
               dangerouslySetInnerHTML={{ __html: highlightSql(sql) }}
               className="text-foreground"
@@ -64,8 +67,8 @@ export function SqlTerminal({ sql }: SqlTerminalProps) {
           </pre>
           <button
             onClick={handleCopy}
-            className="absolute top-3 right-3 p-1.5 rounded-md bg-secondary/80 hover:bg-secondary text-muted-foreground hover:text-foreground transition-colors"
-            title="SQL’i Kopyala"
+            className="absolute top-3 right-3 p-1.5 rounded-md bg-secondary/80 hover:bg-secondary text-muted-foreground hover:text-foreground transition-colors z-10"
+            title={isTr ? "SQL'i Kopyala" : 'Copy SQL'}
           >
             {copied ? <Check className="w-4 h-4 text-primary" /> : <Copy className="w-4 h-4" />}
           </button>

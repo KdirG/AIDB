@@ -27,8 +27,6 @@ interface SidebarProps {
   apiEndpoint: string
   onDatabaseConnect: (metadata: DatabaseMetadata | null) => void
   isDbConnected: boolean
-  businessRules: string[]
-  onBusinessRulesChange: (rules: string[]) => void
   onOpenAnalytics: () => void
   onOpenAdmin: () => void 
   onOpenDev: () => void
@@ -36,7 +34,7 @@ interface SidebarProps {
   onLogoClick?: () => void
 }
 
-type TabType = 'history' | 'rules' | 'system'
+type TabType = 'history' | 'system'
 
 export function Sidebar({ 
   queryHistory, 
@@ -44,8 +42,6 @@ export function Sidebar({
   apiEndpoint, 
   onDatabaseConnect, 
   isDbConnected,
-  businessRules,
-  onBusinessRulesChange,
   onOpenAnalytics,
   onOpenAdmin,
   onOpenDev,
@@ -77,10 +73,10 @@ export function Sidebar({
   const [devQuestion, setDevQuestion] = useState('')
   const [devSql, setDevSql] = useState('')
   const [wizardQuestion, setWizardQuestion] = useState('')
-  const [ruleLogic, setRuleLogic] = useState('')
 
   const handleLogout = () => {
     localStorage.clear()
+    sessionStorage.clear()
     router.push('/login')
   }
 
@@ -104,7 +100,7 @@ export function Sidebar({
     )}>
       <div className="flex items-center justify-between p-5 h-16 shrink-0">
         <button onClick={() => onLogoClick?.() || window.location.reload()} className={cn("flex items-center gap-3 outline-none group", isCollapsed && "mx-auto")}>
-          <div className="relative w-8 h-8 flex-shrink-0 opacity-90 group-hover:opacity-100 transition-opacity">
+          <div className="relative w-10 h-10 flex-shrink-0 opacity-90 group-hover:opacity-100 transition-opacity">
             <Image src="/logo.png" alt="AIDB Logo" fill className="object-contain" priority />
           </div>
           {!isCollapsed && <span className="font-semibold text-xl tracking-tight text-foreground">AIDB</span>}
@@ -208,7 +204,9 @@ export function Sidebar({
 
           {activeTab === 'system' && (
             <div className="space-y-4 animate-in fade-in duration-300">
-              <h3 className="text-xs font-semibold text-muted-foreground tracking-wide uppercase">Yönetim Araçları</h3>
+              <h3 className="text-xs font-semibold text-muted-foreground tracking-wide uppercase">
+                {language === 'tr' ? 'Yönetim Araçları' : 'Management Tools'}
+              </h3>
               <div className="space-y-2">
                 <button 
                   onClick={onOpenAnalytics}
@@ -238,8 +236,8 @@ export function Sidebar({
                 >
                   <HardDrive className="w-5 h-5" />
                   <div className="flex flex-col items-start">
-                    <span className="text-sm font-semibold">Storage & Properties</span>
-                    <span className="text-[10px] opacity-70">Manage Physical Files</span>
+                    <span className="text-sm font-semibold">{language === 'tr' ? 'Depolama & Özellikler' : 'Storage & Properties'}</span>
+                    <span className="text-[10px] opacity-70">{language === 'tr' ? 'Fiziksel Dosyaları Yönet' : 'Manage Physical Files'}</span>
                   </div>
                 </button>
 

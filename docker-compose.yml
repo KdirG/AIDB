@@ -1,0 +1,83 @@
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: aidb-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  orchestrator:
+    image: ghcr.io/${GHCR_OWNER:-local}/aidb-orchestrator:${IMAGE_TAG:-latest}
+    build:
+      context: ./aidb-orchestrator/aidb-orchestrator
+      dockerfile: Dockerfile
+    container_name: aidb-orchestrator
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+    ports:
+      - "${ORCHESTRATOR_PORT:-8089}:8089"
+    environment:
+      SERVER_PORT: "8089"
+      SPRING_REDIS_HOST: redis
+      SPRING_REDIS_PORT: "6379"
+      AIDB_REDIS_EMBEDDED: "false"
+      AIDB_DB_ENCRYPTION_KEY: ${AIDB_DB_ENCRYPTION_KEY:-AIDB-System-AES256-Key-2026}
+      SPRING_DATASOURCE_URL: ${SPRING_DATASOURCE_URL:-jdbc:h2:file:/data/aidb-system;DB_CLOSE_DELAY=-1}
+      SPRING_DATASOURCE_DRIVER_CLASS_NAME: ${SPRING_DATASOURCE_DRIVER_CLASS_NAME:-org.h2.Driver}
+      SPRING_DATASOURCE_USERNAME: ${SPRING_DATASOURCE_USERNAME:-sa}
+      SPRING_DATASOURCE_PASSWORD: ${SPRING_DATASOURCE_PASSWORD:-}
+      SPRING_JPA_DATABASE_PLATFORM: ${SPRING_JPA_DATABASE_PLATFORM:-org.hibernate.dialect.H2Dialect}
+      SPRING_JPA_HIBERNATE_DDL_AUTO: ${SPRING_JPA_HIBERNATE_DDL_AUTO:-update}
+    volumes:
+      - orchestrator_data:/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  intelligence:
+    image: ghcr.io/${GHCR_OWNER:-local}/aidb-intelligence:${IMAGE_TAG:-latest}
+    build:
+      context: ./aidb-intelligence/intelligence-service
+      dockerfile: Dockerfile
+    container_name: aidb-intelligence
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      DISABLE_LOCAL_TRANSLATOR: ${DISABLE_LOCAL_TRANSLATOR:-true}
+      OLLAMA_HOST: ${OLLAMA_HOST:-http://host.docker.internal:11434}
+      CHROMA_PATH: /app/vanna_storage
+      PYTHONIOENCODING: utf-8
+    volumes:
+      - chroma_data:/app/vanna_storage
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  frontend:
+    image: ghcr.io/${GHCR_OWNER:-local}/aidb-frontend:${IMAGE_TAG:-latest}
+    build:
+      context: ./aidb-frontend/frontend/frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8089}
+    container_name: aidb-frontend
+    restart: unless-stopped
+    depends_on:
+      - orchestrator
+    ports:
+      - "${FRONTEND_PORT:-3000}:3000"
+    environment:
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8089}
+
+volumes:
+  orchestrator_data:
+  chroma_data:

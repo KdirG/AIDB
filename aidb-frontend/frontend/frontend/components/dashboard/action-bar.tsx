@@ -3,6 +3,7 @@
 import { useState } from 'react'
 import { Download, BarChart3, FileSpreadsheet, Loader2, History } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { useI18n } from '@/lib/i18n-context'
 import * as XLSX from 'xlsx'
 
 interface ActionBarProps {
@@ -13,6 +14,8 @@ interface ActionBarProps {
 }
 
 export function ActionBar({ data, sql, onGenerateChart, onViewHistory }: ActionBarProps) {
+  const { language } = useI18n()
+  const isTr = language === 'tr'
   const [isExporting, setIsExporting] = useState(false)
 
   const handleExportExcel = async () => {
@@ -56,12 +59,12 @@ export function ActionBar({ data, sql, onGenerateChart, onViewHistory }: ActionB
         {isExporting ? (
           <>
             <Loader2 className="w-4 h-4 animate-spin" />
-            Exporting...
+            {isTr ? 'Dışa Aktarılıyor...' : 'Exporting...'}
           </>
         ) : (
           <>
             <FileSpreadsheet className="w-4 h-4" />
-            Export to Excel
+            {isTr ? "Excel'e Aktar" : 'Export to Excel'}
           </>
         )}
       </button>
@@ -73,7 +76,7 @@ export function ActionBar({ data, sql, onGenerateChart, onViewHistory }: ActionB
         className="flex items-center gap-2 px-3 py-1.5 text-sm font-medium text-muted-foreground hover:text-foreground bg-secondary/50 hover:bg-secondary border border-border rounded-lg transition-all disabled:opacity-50 disabled:cursor-not-allowed"
       >
         <BarChart3 className="w-4 h-4" />
-        Generate Chart
+        {isTr ? 'Grafik Oluştur' : 'Generate Chart'}
       </button>
 
       {/* Tablo Geçmişi (Tüm Tablo İçin) */}
@@ -83,7 +86,7 @@ export function ActionBar({ data, sql, onGenerateChart, onViewHistory }: ActionB
           className="flex items-center gap-2 px-3 py-1.5 text-sm font-bold text-indigo-500 hover:text-indigo-600 bg-indigo-500/10 hover:bg-indigo-500/20 border border-indigo-500/20 rounded-lg transition-all"
         >
           <History className="w-4 h-4" />
-          VIEW TABLE HISTORY
+          {isTr ? 'Tablo Geçmişini Gör' : 'View Table History'}
         </button>
       )}
       

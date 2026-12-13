@@ -3,6 +3,7 @@ package com.example.service;
 import com.example.core.command.SqlQueryCommand;
 import com.example.messaging.MessageProducer;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 
 import com.example.database.repository.QueryHistoryRepository;
@@ -11,6 +12,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 
 @Service
 public class QueryService {
@@ -20,6 +22,9 @@ public class QueryService {
 
     @Autowired
     private QueryHistoryRepository historyRepository;
+
+    @Autowired
+    private StringRedisTemplate redisTemplate;
 
     private final ObjectMapper mapper = new ObjectMapper();
 
@@ -105,5 +110,12 @@ public class QueryService {
         }
 
         return false; // Bulunamadı veya zaten iptal edilmiş
+    }
+
+    public void cancelRunningQuery(String requestId) {
+        pendingQueries.remove(requestId);
+        redisTemplate.opsForValue().set("aidb_cancel:" + requestId, "1", 10, TimeUnit.MINUTES);
+        redisTemplate.convertAndSend("aidb_cancel_queue", requestId);
+        System.out.println("[AIDB-CANCEL] İptal sinyali Redis'e gönderildi: " + requestId);
     }
 }

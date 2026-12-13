@@ -1,0 +1,53 @@
+# ==============================================================================
+# AIDB Project Root .gitignore
+# ==============================================================================
+
+# Built Executables & All-in-One Releases (3.4+ GB — GitHub 100MB limitini aşar)
+releases/
+*.exe
+*.msi
+*.dmg
+*.AppImage
+
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+
+# Java / Maven
+**/target/
+*.jar
+*.war
+*.ear
+*.class
+*.iml
+.idea/
+
+# Node.js / Next.js / Tauri
+**/node_modules/
+**/.next/
+**/out/
+**/src-tauri/target/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+test-results/
+playwright-report/
+
+# Python / PyInstaller / ChromaDB
+**/__pycache__/
+*.py[cod]
+*$py.class
+*.spec
+.venv/
+venv/
+.pytest_cache/
+vanna_storage/
+**/vanna_storage/
+chroma.sqlite3
+
+# Logs & OS Artifacts
+*.log
+.DS_Store
+Thumbs.db

@@ -17,19 +17,22 @@ public class SqlQueryCommand extends BaseCommand {
     private boolean allowDdl = false;   // Güvenlik: CREATE/DROP izni
     private boolean needsTranslation = true;  // translator.py aktif mi?
     private boolean needsRefinement = true;   // refiner.py (Smart Mode) aktif mi?
+    private String language = "tr";           // Arayüz dili ("tr" veya "en")
     
     // ✨ EKLEDİĞİMİZ ALANLAR: Yetki kontrolü ve Dinamik Bağlantı için ✨
     private Long dbId;                  // Frontend'den gelen veritabanı ID'si
     private String connectionUrl;       // Python'un bağlanacağı JDBC -> ODBC URL'i
-    private boolean isSandbox = false;  // ✨ YENİ: Veritabanı sandbox mı?
 
     // ✨ TEMPORAL HISTORY Desteği için ✨
     private java.util.Map<String, Object> rowData; // Geçmişi çekilecek satır verisi
     private String originalSql; // Satırın çekildiği orijinal sorgu
-    // -------------------------------------------------------------
 
-    // İş kurallarını (Business Rules) taşımak için
-    private List<String> businessRules = new ArrayList<>();
+    // ✨ ADMIN LLM MODEL SEÇİMİ (Sunucu tarafından enjekte edilir) ✨
+    private String llmProvider = "ollama";
+    private String llmModel = "qwen2.5-coder:latest";
+    private String llmBaseUrl = "";
+    private String llmApiKey = "";
+    // -------------------------------------------------------------
 
     public SqlQueryCommand() {
         super();
@@ -53,20 +56,26 @@ public class SqlQueryCommand extends BaseCommand {
     public void setNeedsTranslation(boolean needsTranslation) { this.needsTranslation = needsTranslation; }
     public boolean isNeedsRefinement() { return needsRefinement; }
     public void setNeedsRefinement(boolean needsRefinement) { this.needsRefinement = needsRefinement; }
-    public List<String> getBusinessRules() { return businessRules; }
-    public void setBusinessRules(List<String> businessRules) { this.businessRules = businessRules; }
+    public String getLanguage() { return language; }
+    public void setLanguage(String language) { this.language = language; }
 
     // ✨ YENİ GETTER VE SETTERLAR ✨
     public Long getDbId() { return dbId; }
     public void setDbId(Long dbId) { this.dbId = dbId; }
     public String getConnectionUrl() { return connectionUrl; }
     public void setConnectionUrl(String connectionUrl) { this.connectionUrl = connectionUrl; }
-    public boolean isSandbox() { return isSandbox; }
-    public void setSandbox(boolean sandbox) { this.isSandbox = sandbox; }
     public java.util.Map<String, Object> getRowData() { return rowData; }
     public void setRowData(java.util.Map<String, Object> rowData) { this.rowData = rowData; }
     public String getOriginalSql() { return originalSql; }
     public void setOriginalSql(String originalSql) { this.originalSql = originalSql; }
+    public String getLlmProvider() { return llmProvider; }
+    public void setLlmProvider(String llmProvider) { this.llmProvider = llmProvider; }
+    public String getLlmModel() { return llmModel; }
+    public void setLlmModel(String llmModel) { this.llmModel = llmModel; }
+    public String getLlmBaseUrl() { return llmBaseUrl; }
+    public void setLlmBaseUrl(String llmBaseUrl) { this.llmBaseUrl = llmBaseUrl; }
+    public String getLlmApiKey() { return llmApiKey; }
+    public void setLlmApiKey(String llmApiKey) { this.llmApiKey = llmApiKey; }
 
     @Override
     public String toString() {

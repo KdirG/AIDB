@@ -1,9 +1,10 @@
 'use client'
 
 import React, { useState, useEffect, useCallback } from 'react'
-import { X, HardDrive, Database, Settings2, Shield, RefreshCw, AlertTriangle, Scissors, Zap, ChevronRight } from 'lucide-react'
+import { X, HardDrive, Database, Settings2, Shield, RefreshCw, AlertTriangle, Scissors, Zap, ChevronRight, Table2 } from 'lucide-react'
 import { useToast } from '@/components/ui/use-toast'
 import { useI18n } from "@/lib/i18n-context"
+import { DbBrandIcon } from './db-icons'
 
 interface StoragePanelProps {
   isOpen: boolean;
@@ -25,10 +26,20 @@ interface FileMetrics {
   growth: string;
 }
 
+interface TableMetrics {
+  tableName: string;
+  rowCount: number;
+  sizeMb: number;
+  indexSizeMb: number;
+}
+
 interface StorageMetrics {
   databaseName: string;
+  dbType?: string;
   collation: string;
+  totalSizeMb?: number;
   files: FileMetrics[];
+  tables?: TableMetrics[];
 }
 
 // Collation → localized label
@@ -103,8 +114,10 @@ export function StoragePanel({ isOpen, onClose, apiEndpoint, activeDbName, activ
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || `Sunucu hatası: HTTP ${response.status}`);
-      if (!data.files || data.files.length === 0) throw new Error('Veritabanı dosya bilgisi döndürülemedi.');
-      setMetrics(data);
+      if ((!data.files || data.files.length === 0) && (!data.tables || data.tables.length === 0)) {
+        throw new Error(isTr ? 'Veritabanı depolama veya tablo bilgisi döndürülemedi.' : 'Could not retrieve database storage or table info.');
+      }
+      setMetrics({ ...data, files: data.files || [], tables: data.tables || [] });
     } catch (error: any) {
       console.error("Storage fetch error:", error);
       setErrorMsg(error.message || (isTr ? "Bilinmeyen bir sunucu hatası oluştu." : "An unknown server error occurred."));
@@ -261,21 +274,39 @@ export function StoragePanel({ isOpen, onClose, apiEndpoint, activeDbName, activ
           ) : metrics ? (
             <div className="space-y-6 animate-in fade-in slide-in-from-bottom-2 duration-500">
               
-              {/* Dil Desteği & Karakter Seti */}
-              <div className="flex items-center justify-between bg-card border border-border/50 rounded-xl p-4 shadow-sm">
-                <div className="flex items-center gap-3">
-                  <Shield className="w-5 h-5 text-emerald-500" />
-                  <div>
-                    <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">{s.collationLabel}</p>
-                    <p className="text-sm font-medium mt-0.5 text-foreground/80">{getCollationLabel(metrics.collation, isTr)}</p>
+              {/* Veritabanı Özeti & Karakter Seti */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="bg-card border border-border/50 rounded-xl p-4 shadow-sm flex items-center gap-3">
+                  <DbBrandIcon type={metrics.dbType || 'mssql'} className="w-9 h-9" />
+                  <div className="min-w-0">
+                    <p className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider">{isTr ? 'Motor / Toplam Boyut' : 'Engine / Total Size'}</p>
+                    <p className="text-base font-black text-foreground truncate">
+                      {(metrics.dbType || 'mssql').toUpperCase()} • {metrics.totalSizeMb ?? 0} MB
+                    </p>
                   </div>
                 </div>
-                <div className="px-4 py-1.5 bg-emerald-500/10 text-emerald-500 border border-emerald-500/20 rounded-full text-sm font-bold shadow-inner">
-                  {metrics.collation}
+                <div className="bg-card border border-border/50 rounded-xl p-4 shadow-sm flex items-center gap-3">
+                  <div className="p-2 bg-primary/10 rounded-lg">
+                    <Table2 className="w-5 h-5 text-primary" />
+                  </div>
+                  <div>
+                    <p className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider">{isTr ? 'Tablo Sayısı' : 'Table Count'}</p>
+                    <p className="text-base font-black text-foreground">{metrics.tables?.length || 0}</p>
+                  </div>
+                </div>
+                <div className="bg-card border border-border/50 rounded-xl p-4 shadow-sm flex items-center gap-3">
+                  <Shield className="w-5 h-5 text-emerald-500 shrink-0" />
+                  <div className="min-w-0">
+                    <p className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider">{s.collationLabel}</p>
+                    <p className="text-xs font-bold text-emerald-500 truncate" title={metrics.collation || ''}>
+                      {metrics.collation || (isTr ? 'Standart' : 'Standard')}
+                    </p>
+                  </div>
                 </div>
               </div>
 
-              {/* Grid: Files */}
+              {/* Grid: Files (MSSQL Fiziksel Dosyalar) */}
+              {metrics.files.length > 0 && (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                 {metrics.files.map((file, idx) => {
                   const isData = file.fileType === 'ROWS';
@@ -381,6 +412,64 @@ export function StoragePanel({ isOpen, onClose, apiEndpoint, activeDbName, activ
                   );
                 })}
               </div>
+              )}
+
+              {/* Çoklu-DB Tablo Boyutları & Satır Sayıları */}
+              {metrics.tables && metrics.tables.length > 0 && (() => {
+                const maxTableMb = Math.max(...metrics.tables.map((tb) => tb.sizeMb || 0), 0.001);
+                return (
+                  <div className="bg-card border border-border/50 rounded-2xl p-5 shadow-sm">
+                    <div className="flex items-center justify-between mb-4">
+                      <div className="flex items-center gap-2">
+                        <Table2 className="w-4 h-4 text-primary" />
+                        <h3 className="text-sm font-bold text-foreground uppercase tracking-wider">
+                          {isTr ? 'Tablo Boyutları & Satır Sayıları' : 'Table Sizes & Row Counts'}
+                        </h3>
+                      </div>
+                      <span className="text-xs text-muted-foreground font-medium">
+                        {isTr ? `İlk ${metrics.tables.length} tablo` : `Top ${metrics.tables.length} tables`}
+                      </span>
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse">
+                        <thead>
+                          <tr className="border-b border-border/60 text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+                            <th className="py-2 pr-4">{isTr ? 'Tablo Adı' : 'Table Name'}</th>
+                            <th className="py-2 px-3 text-right">{isTr ? 'Satır Sayısı' : 'Rows'}</th>
+                            <th className="py-2 px-3 text-right">{isTr ? 'Boyut (MB)' : 'Size (MB)'}</th>
+                            <th className="py-2 px-3 text-right">{isTr ? 'İndeks (MB)' : 'Index (MB)'}</th>
+                            <th className="py-2 pl-3 w-32">{isTr ? 'Oran' : 'Share'}</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-border/40 text-xs">
+                          {metrics.tables.map((tb, idx) => {
+                            const barPct = tb.sizeMb > 0 ? Math.max(4, Math.round((tb.sizeMb / maxTableMb) * 100)) : 0;
+                            return (
+                              <tr key={idx} className="hover:bg-secondary/30 transition-colors">
+                                <td className="py-2.5 pr-4 font-mono font-semibold text-foreground">{tb.tableName}</td>
+                                <td className="py-2.5 px-3 text-right font-mono text-muted-foreground">
+                                  {tb.rowCount.toLocaleString(isTr ? 'tr-TR' : 'en-US')}
+                                </td>
+                                <td className="py-2.5 px-3 text-right font-mono font-bold text-foreground">
+                                  {tb.sizeMb.toFixed(3)}
+                                </td>
+                                <td className="py-2.5 px-3 text-right font-mono text-muted-foreground">
+                                  {tb.indexSizeMb.toFixed(3)}
+                                </td>
+                                <td className="py-2.5 pl-3">
+                                  <div className="w-full h-2 rounded-full bg-secondary overflow-hidden">
+                                    <div className="h-full bg-primary/80 rounded-full" style={{ width: `${barPct}%` }} />
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* Physical Path Info */}
               {metrics.files.length > 0 && (

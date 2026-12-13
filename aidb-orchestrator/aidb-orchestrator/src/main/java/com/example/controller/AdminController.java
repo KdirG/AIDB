@@ -33,7 +33,6 @@ public class AdminController {
             db.setDbName(request.getDatabaseName());
             db.setDbType(request.getDbType());
             db.setConnectionUrl(request.getConnectionUrl());
-            db.setSandbox(request.isSandbox());
             
             databaseRepository.save(db);
             return ResponseEntity.ok(Map.of("message", "Veritabanı kaydedildi."));
@@ -49,15 +48,6 @@ public class AdminController {
         user.setCanModify(!user.isCanModify()); // DML yetkisi burada değişiyor
         userRepository.save(user);
         return ResponseEntity.ok(user);
-    }
-
-    @PostMapping("/databases/{id}/toggle-sandbox")
-    @PreAuthorize("hasRole('ADMIN')")
-    public ResponseEntity<?> toggleSandbox(@PathVariable Long id) {
-        DatabaseEntity db = databaseRepository.findById(id).orElseThrow();
-        db.setSandbox(!db.isSandbox()); // Sandbox durumunu değiştir
-        databaseRepository.save(db);
-        return ResponseEntity.ok(db);
     }
 
     @GetMapping("/users") @PreAuthorize("hasRole('ADMIN')") public List<User> getAllUsers() { return userRepository.findAll(); }
@@ -102,14 +92,11 @@ public class AdminController {
         private String databaseName;
         private String connectionUrl;
         private String dbType;
-        private boolean isSandbox;
         public String getDatabaseName() { return databaseName; }
         public void setDatabaseName(String databaseName) { this.databaseName = databaseName; }
         public String getConnectionUrl() { return connectionUrl; }
         public void setConnectionUrl(String connectionUrl) { this.connectionUrl = connectionUrl; }
         public String getDbType() { return dbType; }
         public void setDbType(String dbType) { this.dbType = dbType; }
-        public boolean isSandbox() { return isSandbox; }
-        public void setSandbox(boolean sandbox) { isSandbox = sandbox; }
     }
 }

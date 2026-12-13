@@ -8,6 +8,7 @@ import { ActionBar } from './action-bar'
 import { VersionPanel } from './version-panel'
 import { cn } from '@/lib/utils'
 import { useI18n } from '@/lib/i18n-context'
+import { API_ENDPOINT } from '@/lib/config'
 
 interface ResultCardProps {
   sql: string
@@ -37,7 +38,7 @@ export function ResultCard({ sql, data, onGenerateChart, onRestoreAction, execut
       const activeDb = localStorage.getItem('aidb_active_db')
       const dbId = activeDb ? parseInt(activeDb) : null
 
-      const res = await fetch('http://localhost:8089/api/v1/history', {
+      const res = await fetch(`${API_ENDPOINT}/api/v1/history`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -54,29 +55,28 @@ export function ResultCard({ sql, data, onGenerateChart, onRestoreAction, execut
       const { requestId } = await res.json();
 
       // SSE Dinleyicisi aç
-      const sseUrl = `http://localhost:8089/api/v1/stream?requestId=${requestId}`;
-      const token = localStorage.getItem('token') || '';
+      const evtSource = new EventSource(`${API_ENDPOINT}/api/sse/subscribe/${requestId}`);
       
-      const evtSource = new EventSource(`${sseUrl}&token=${token}`);
-      
-      evtSource.onmessage = (event) => {
+      evtSource.addEventListener("query_result", (event: any) => {
         try {
-          const data = JSON.parse(event.data);
+          const parsed = JSON.parse(event.data);
           
-          if (data.status === 'SUCCESS') {
-            setHistoryData(data.resultData || []);
+          if (parsed.status === 'SUCCESS') {
+            setHistoryData(parsed.resultData || []);
             setIsHistoryOpen(true);
             setIsHistoryLoading(false);
             evtSource.close();
-          } else if (data.status === 'ERROR') {
-            alert("Error fetching history: " + data.errorMessage);
+          } else if (parsed.status === 'ERROR') {
+            alert("Error fetching history: " + parsed.errorMessage);
             setIsHistoryLoading(false);
             evtSource.close();
           }
         } catch (e) {
           console.error("SSE Parse Hatası:", e);
+          setIsHistoryLoading(false);
+          evtSource.close();
         }
-      };
+      });
 
       evtSource.onerror = () => {
         evtSource.close();
@@ -147,7 +147,7 @@ export function ResultCard({ sql, data, onGenerateChart, onRestoreAction, execut
         )}
         <DataTable 
           data={data} 
-          onHistoryClick={(data && data.length > 0 && Object.keys(data[0]).some(k => k.toLowerCase() === 'sysendtime')) ? handleHistoryClick : undefined} 
+          onHistoryClick={(data && data.length > 0) ? handleHistoryClick : undefined} 
         />
       </div>
 

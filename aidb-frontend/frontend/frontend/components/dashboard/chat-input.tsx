@@ -13,7 +13,8 @@ interface ChatInputProps {
   mode: 'quick' | 'smart'
   onModeChange: (mode: 'quick' | 'smart') => void
   initialValue?: string
-  activeDbName?: string 
+  activeDbName?: string
+  topSlot?: React.ReactNode
 }
 
 export function ChatInput({
@@ -24,6 +25,7 @@ export function ChatInput({
   onModeChange,
   initialValue,
   activeDbName,
+  topSlot,
 }: ChatInputProps) {
   const { t } = useI18n()
   const [input, setInput] = useState('')
@@ -70,14 +72,18 @@ export function ChatInput({
     <div className="border-t border-border bg-background p-4 md:p-6 pb-8 shrink-0">
       <form onSubmit={handleSubmit} className="max-w-4xl mx-auto flex flex-col gap-2">
         
-        {activeDbName && (
+        {topSlot ? (
+          <div className="flex items-center gap-2 mb-1 px-1">
+            {topSlot}
+          </div>
+        ) : activeDbName ? (
           <div className="flex items-center gap-2 mb-1 px-1">
             <div className="flex items-center gap-1.5 px-2.5 py-1 bg-primary/10 border border-primary/20 rounded-full text-[10px] font-bold text-primary animate-in fade-in slide-in-from-left-2">
               <Database className="w-3 h-3" />
               {t.chat.querying} <span className="text-foreground uppercase">{activeDbName}</span>
             </div>
           </div>
-        )}
+        ) : null}
 
         <div className="relative flex items-end shadow-sm bg-secondary/20 rounded-xl border border-border transition-all duration-500 hover:shadow-md focus-within:border-primary focus-within:ring-1 focus-within:ring-primary focus-within:shadow-[0_8px_30px_rgb(5,150,105,0.12)] focus-within:-translate-y-1">
           <textarea

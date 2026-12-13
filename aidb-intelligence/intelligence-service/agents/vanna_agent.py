@@ -1,3 +1,4 @@
+import os
 import json
 import pandas as pd
 from sqlalchemy import create_engine, inspect, text
@@ -7,8 +8,14 @@ from vanna.legacy.chromadb import ChromaDB_VectorStore
 class AIDBVanna(ChromaDB_VectorStore, Ollama):
     def __init__(self, config=None, db_url=None):
         config = config or {'model': 'qwen2.5-coder'}
-        ChromaDB_VectorStore.__init__(self, config={'path': './vanna_storage'})
-        Ollama.__init__(self, config=config)
+        if os.environ.get("OLLAMA_HOST") and "ollama_host" not in config:
+            config["ollama_host"] = os.environ["OLLAMA_HOST"]
+        ChromaDB_VectorStore.__init__(self, config={'path': os.environ.get('CHROMA_PATH', './vanna_storage')})
+        try:
+            Ollama.__init__(self, config=config)
+        except Exception as ollama_err:
+            print(f"[Vanna] Ollama başlatma uyarısı (harici API modunda devam ediliyor): {ollama_err}")
+            self.model = config.get('model', 'qwen2.5-coder')
         self.allow_llm_to_see_data = True
         self.engine = None
         self.db_url = None
@@ -56,6 +63,28 @@ class AIDBVanna(ChromaDB_VectorStore, Ollama):
         if 'postgres' in url: return 'postgresql'
         if 'mysql' in url: return 'mysql'
         return 'sqlite'
+
+    def index_schema_summaries(self, db_url: str, table_summaries: dict):
+        """Buyuk veritabanlari icin tablo ozetlerini ChromaDB vektor deposuna indeksler."""
+        if not hasattr(self, '_indexed_dbs'):
+            self._indexed_dbs = set()
+        if db_url in self._indexed_dbs:
+            return
+        try:
+            for table_name, info in table_summaries.items():
+                self.add_ddl(info["summary"])
+            self._indexed_dbs.add(db_url)
+            print(f"[VannaRAG] {len(table_summaries)} tablo ChromaDB'ye indekslendi.")
+        except Exception as e:
+            print(f"[VannaRAG] Indeksleme uyarisi: {e}")
+
+    def retrieve_relevant_tables(self, question: str, n_results: int = 10) -> list:
+        """Soruyla en alakali tablo DDL/ozetlerini ChromaDB'den getirir."""
+        try:
+            return self.get_related_ddl(question=question, n_results=n_results) or []
+        except Exception as e:
+            print(f"[VannaRAG] Arama uyarisi: {e}")
+            return []
 
     def process(self, command_data):
         prompt = command_data.get("englishPrompt") or command_data.get("rawPrompt")

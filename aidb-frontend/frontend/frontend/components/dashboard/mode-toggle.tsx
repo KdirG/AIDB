@@ -2,6 +2,7 @@
 
 import { Zap, Sparkles } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { useI18n } from '@/lib/i18n-context'
 
 interface ModeToggleProps {
   mode: 'quick' | 'smart'
@@ -9,6 +10,9 @@ interface ModeToggleProps {
 }
 
 export function ModeToggle({ mode, onModeChange }: ModeToggleProps) {
+  const { language } = useI18n()
+  const isTr = language === 'tr'
+
   return (
     // p-1'i p-0.5 yaparak dikeydeki yüksekliği azalttık
     <div className="flex items-center gap-0.5 p-0.5 bg-secondary/50 rounded-lg border border-border h-fit">
@@ -24,7 +28,7 @@ export function ModeToggle({ mode, onModeChange }: ModeToggleProps) {
         )}
       >
         <Zap className={cn("w-3.5 h-3.5 transition-transform duration-500 group-hover:rotate-12", mode === 'quick' && "animate-pulse drop-shadow-sm")} />
-        <span className="text-[12px]">HIZLI</span>
+        <span className="text-[12px]">{isTr ? 'HIZLI' : 'FAST'}</span>
       </button>
 
       {/* AKILLI MOD BUTONU */}
@@ -39,7 +43,7 @@ export function ModeToggle({ mode, onModeChange }: ModeToggleProps) {
         )}
       >
         <Sparkles className={cn("w-3.5 h-3.5 transition-transform duration-500 group-hover:rotate-12", mode === 'smart' && "animate-pulse drop-shadow-sm")} />
-        <span className="text-[12px]">AKILLI</span>
+        <span className="text-[12px]">{isTr ? 'AKILLI' : 'SMART'}</span>
       </button>
     </div>
   )

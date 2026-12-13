@@ -13,11 +13,12 @@ import { StoragePanel } from './storage-panel'
 import { ResultCard } from './result-card'
 import type { ChatMessage, QueryHistoryItem, MetricsData } from '@/lib/types'
 import { useToast } from '@/components/ui/use-toast'
-import { TrendingUp, Users, PackageSearch } from 'lucide-react'
+import { TrendingUp, Users, PackageSearch, Table2, Link2 } from 'lucide-react'
+import type { DynamicSuggestion, DatabaseMetadata } from './database-modal'
+import { ConnectionSwitcher } from './connection-switcher'
 import { useI18n } from '@/lib/i18n-context'
 import { cn } from '@/lib/utils'
-
-const API_ENDPOINT = "http://localhost:8089";
+import { API_ENDPOINT } from '@/lib/config'
 
 export function Dashboard() {
   const router = useRouter()
@@ -27,6 +28,7 @@ export function Dashboard() {
   const [isAuthenticated, setIsAuthenticated] = useState(false)
 
   const eventSourceRef = useRef<EventSource | null>(null);
+  const activeRequestIdRef = useRef<string | null>(null);
 
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [queryHistory, setQueryHistory] = useState<QueryHistoryItem[]>([])
@@ -35,7 +37,9 @@ export function Dashboard() {
   const [mode, setMode] = useState<'quick' | 'smart'>('smart');
   
   // Aktif seçili veritabanı state'i
-  const [activeDatabase, setActiveDatabase] = useState<{id: number | null, dbName: string, connectionUrl?: string} | null>(null);
+  const [activeDatabase, setActiveDatabase] = useState<{id: number | null, dbName: string, dbType?: string, connectionUrl?: string} | null>(null);
+  const [dynamicSuggestions, setDynamicSuggestions] = useState<DynamicSuggestion[]>([]);
+  const [profileRefreshKey, setProfileRefreshKey] = useState(0);
 
   const [pendingApproval, setPendingApproval] = useState<{sql: string, id: string, data?: any[], answer?: string} | null>(null);
   const [isAnalyticsOpen, setIsAnalyticsOpen] = useState(false)
@@ -52,7 +56,6 @@ export function Dashboard() {
     queryCount: 0
   })
   
-  const [businessRules, setBusinessRules] = useState<string[]>([]) 
   const messagesEndRef = useRef<HTMLDivElement>(null)
 
   const scrollToBottom = useCallback(() => {
@@ -75,7 +78,7 @@ export function Dashboard() {
         router.push('/login')
       }
     } catch (err) {
-      console.error("[AIDB] Geçmiş yükleme hatası:", err);
+      console.warn("[AIDB] Geçmiş yükleme hatası (Backend henüz hazır olmayabilir):", err);
     }
   }, [router]);
 
@@ -88,17 +91,28 @@ export function Dashboard() {
       setIsAuthenticated(true)
       loadHistory()
       
-      // Refresh atıldığında aktif veritabanı durumunu geri yükle
-      const storedDbId = localStorage.getItem('aidb_active_db');
-      const storedDbName = localStorage.getItem('aidb_active_db_name');
-      const storedConnUrl = localStorage.getItem('aidb_active_db_url');
+      // Eski oturumlardan kalıcı localStorage'da kalmış olabilecek hayalet DB bilgisini temizle
+      localStorage.removeItem('aidb_active_db');
+      localStorage.removeItem('aidb_active_db_name');
+      localStorage.removeItem('aidb_active_db_url');
+
+      // Sadece mevcut oturum içi yenilemelerde (F5) aktif veritabanı durumunu geri yükle
+      const storedDbId = sessionStorage.getItem('aidb_active_db');
+      const storedDbName = sessionStorage.getItem('aidb_active_db_name');
+      const storedDbType = sessionStorage.getItem('aidb_active_db_type');
+      const storedConnUrl = sessionStorage.getItem('aidb_active_db_url');
+      const storedSuggestions = sessionStorage.getItem('aidb_active_db_suggestions');
       if (storedDbName) {
         setActiveDatabase({ 
           id: storedDbId ? parseInt(storedDbId) : null, 
           dbName: storedDbName,
+          dbType: storedDbType || undefined,
           connectionUrl: storedConnUrl || undefined
         });
         setMetrics(prev => ({ ...prev, dbConnected: true }));
+        if (storedSuggestions) {
+          try { setDynamicSuggestions(JSON.parse(storedSuggestions)); } catch {}
+        }
       }
     }
   }, [router, loadHistory])
@@ -160,12 +174,38 @@ export function Dashboard() {
   };
 
   const handleStop = useCallback(() => {
+    const reqIdToCancel = activeRequestIdRef.current;
+    activeRequestIdRef.current = null;
+
     if (eventSourceRef.current) {
       eventSourceRef.current.close();
       eventSourceRef.current = null;
     }
+
+    if (reqIdToCancel) {
+      const token = localStorage.getItem('token');
+      if (token) {
+        fetch(`${API_ENDPOINT}/api/v1/query/cancel/${reqIdToCancel}`, {
+          method: 'POST',
+          headers: { 'Authorization': `Bearer ${token}` }
+        }).catch(err => console.error("[AIDB] İptal isteği hatası:", err));
+      }
+    }
+
     setIsLoading(false);
-    setMessages(prev => prev.filter(m => !m.isLoading));
+    const cancelText = language === 'tr'
+      ? ' Sorgu kullanıcı tarafından iptal edildi.'
+      : ' Query was cancelled by user.';
+    setMessages(prev => [
+      ...prev.filter(m => !m.isLoading),
+      {
+        id: 'cancelled-' + Date.now(),
+        role: 'assistant',
+        content: cancelText,
+        timestamp: new Date(),
+        isLoading: false,
+      }
+    ]);
     toast({
       title: language === 'tr' ? "İşlem Durduruldu" : "Operation Stopped",
       description: language === 'tr' ? "Sorgu isteği kullanıcı tarafından iptal edildi." : "Query request cancelled by user.",
@@ -186,8 +226,8 @@ export function Dashboard() {
     let currentDbName = activeDatabase?.dbName;
     
     if (!currentDbId) {
-       const storedDb = localStorage.getItem('aidb_active_db');
-       const storedDbName = localStorage.getItem('aidb_active_db_name');
+       const storedDb = sessionStorage.getItem('aidb_active_db');
+       const storedDbName = sessionStorage.getItem('aidb_active_db_name');
        if (storedDb) {
            currentDbId = parseInt(storedDb);
            currentDbName = storedDbName || "UnknownDB";
@@ -207,6 +247,7 @@ export function Dashboard() {
     }
 
     const requestId = crypto.randomUUID();
+    activeRequestIdRef.current = requestId;
     const startTime = performance.now();
 
     const userMessage: ChatMessage = { id: requestId, role: 'user', content: message, timestamp: new Date() }
@@ -245,6 +286,7 @@ export function Dashboard() {
           answer: t.dashboard.confirmDesc || "Lütfen yukarıdaki simülasyon sonucunu inceleyin ve onaylayın."
         });
         
+        activeRequestIdRef.current = null;
         setIsLoading(false);
         return;
       }
@@ -262,6 +304,7 @@ export function Dashboard() {
           isLoading: false
         };
         setMessages(prev => [...prev.filter(m => m.id !== loadingId), successBubble]);
+        activeRequestIdRef.current = null;
         setIsLoading(false);
         setPendingApproval(null);
         loadHistory(); 
@@ -300,11 +343,13 @@ export function Dashboard() {
       
       eventSource.close();
       eventSourceRef.current = null;
+      activeRequestIdRef.current = null;
     });
 
     eventSource.onerror = () => {
       eventSource.close();
       eventSourceRef.current = null;
+      activeRequestIdRef.current = null;
       setIsLoading(false);
       setMessages(prev => [
         ...prev.filter(m => m.id !== loadingId), 
@@ -322,8 +367,9 @@ export function Dashboard() {
         },
         body: JSON.stringify({
           requestId: requestId,
-          rawPrompt: businessRules.length > 0 ? `${message} [Kurallar: ${businessRules.join(' | ')}]` : message,
+          rawPrompt: message,
           needsRefinement: mode === 'smart',
+          language: language,
           targetDbName: currentDbName,
           dbId: currentDbId
         }),
@@ -333,6 +379,7 @@ export function Dashboard() {
       if (response.status === 403) {
         const errJson = await response.json();
         eventSource.close();
+        activeRequestIdRef.current = null;
         setIsLoading(false);
         setMessages(prev => [
             ...prev.filter(m => m.id !== loadingId),
@@ -342,6 +389,7 @@ export function Dashboard() {
       }
     } catch (error) {
       eventSource.close();
+      activeRequestIdRef.current = null;
       setIsLoading(false);
     }
   }
@@ -378,6 +426,50 @@ export function Dashboard() {
     }
   };
 
+  const handleDatabaseConnect = useCallback((meta: DatabaseMetadata | null) => {
+    setMetrics(prev => ({ ...prev, dbConnected: meta !== null }));
+    if (meta) {
+      setActiveDatabase({
+        id: meta.id,
+        dbName: meta.dbName,
+        dbType: meta.dbType,
+        connectionUrl: meta.connectionUrl || undefined,
+      });
+      sessionStorage.setItem('aidb_active_db_name', meta.dbName);
+      if (meta.dbType) {
+        sessionStorage.setItem('aidb_active_db_type', meta.dbType);
+      } else {
+        sessionStorage.removeItem('aidb_active_db_type');
+      }
+      if (meta.id) {
+        sessionStorage.setItem('aidb_active_db', meta.id.toString());
+      } else {
+        sessionStorage.removeItem('aidb_active_db');
+      }
+      if (meta.connectionUrl) {
+        sessionStorage.setItem('aidb_active_db_url', meta.connectionUrl);
+      } else {
+        sessionStorage.removeItem('aidb_active_db_url');
+      }
+      if (meta.suggestions && meta.suggestions.length > 0) {
+        setDynamicSuggestions(meta.suggestions);
+        sessionStorage.setItem('aidb_active_db_suggestions', JSON.stringify(meta.suggestions));
+      } else {
+        setDynamicSuggestions([]);
+        sessionStorage.removeItem('aidb_active_db_suggestions');
+      }
+      setProfileRefreshKey((k) => k + 1);
+    } else {
+      setActiveDatabase(null);
+      setDynamicSuggestions([]);
+      sessionStorage.removeItem('aidb_active_db');
+      sessionStorage.removeItem('aidb_active_db_name');
+      sessionStorage.removeItem('aidb_active_db_type');
+      sessionStorage.removeItem('aidb_active_db_url');
+      sessionStorage.removeItem('aidb_active_db_suggestions');
+    }
+  }, []);
+
   if (!isMounted || !isAuthenticated) return null;
 
   return (
@@ -386,31 +478,8 @@ export function Dashboard() {
         queryHistory={queryHistory}
         onSelectQuery={handleSelectQuery}
         apiEndpoint={API_ENDPOINT}
-        onDatabaseConnect={(meta) => {
-            setMetrics(prev => ({ ...prev, dbConnected: meta !== null }));
-            if(meta) {
-              setActiveDatabase({id: meta.id, dbName: meta.dbName, connectionUrl: meta.connectionUrl || undefined});
-              localStorage.setItem('aidb_active_db_name', meta.dbName);
-              if (meta.id) {
-                localStorage.setItem('aidb_active_db', meta.id.toString());
-              } else {
-                localStorage.removeItem('aidb_active_db');
-              }
-              if (meta.connectionUrl) {
-                localStorage.setItem('aidb_active_db_url', meta.connectionUrl);
-              } else {
-                localStorage.removeItem('aidb_active_db_url');
-              }
-            } else {
-              setActiveDatabase(null);
-              localStorage.removeItem('aidb_active_db');
-              localStorage.removeItem('aidb_active_db_name');
-              localStorage.removeItem('aidb_active_db_url');
-            }
-        }}
+        onDatabaseConnect={handleDatabaseConnect}
         isDbConnected={metrics.dbConnected}
-        businessRules={businessRules}
-        onBusinessRulesChange={setBusinessRules}
         onOpenAnalytics={() => setIsAnalyticsOpen(true)}
         onOpenAdmin={() => setIsAdminOpen(true)} 
         onOpenDev={() => setIsDevOpen(true)}
@@ -419,12 +488,11 @@ export function Dashboard() {
       />
 
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden relative">
-        
         <div className="flex-1 overflow-y-auto custom-scrollbar bg-dot-pattern">
             <div className="max-w-4xl mx-auto p-6 space-y-6">
               {messages.length === 0 && !isLoading ? (
                 <div className="flex flex-col items-center justify-center h-[70vh] text-center relative z-10 max-w-2xl mx-auto">
-                  <div className="relative w-16 h-16 mb-6 animate-in fade-in zoom-in duration-700">
+                  <div className="relative w-24 h-24 mx-auto mb-6 animate-in fade-in zoom-in duration-700">
                     <div className="absolute inset-0 bg-primary/20 blur-[40px] rounded-full pointer-events-none" />
                     <Image src="/logo.png" alt="AIDB Logo" fill priority className="object-contain relative z-10" />
                   </div>
@@ -438,11 +506,18 @@ export function Dashboard() {
                   </p>
 
                   <div className="flex flex-wrap justify-center gap-2 animate-in fade-in slide-in-from-bottom-4 duration-1000 delay-400">
-                    {[
-                      { label: t.dashboard.chips.sales, icon: TrendingUp, query: language === 'tr' ? 'Son 30 gündeki toplam satışları göster' : 'Show total sales in the last 30 days' },
-                      { label: t.dashboard.chips.orders, icon: Users, query: language === 'tr' ? 'En çok sipariş veren 5 müşteriyi listele' : 'List top 5 customers with most orders' },
-                      { label: t.dashboard.chips.stock, icon: PackageSearch, query: language === 'tr' ? 'Hangi kategorilerde stoklar kritik seviyede?' : 'Which categories have critical stock levels?' }
-                    ].map((chip) => (
+                    {(dynamicSuggestions.length > 0
+                      ? dynamicSuggestions.map((item) => ({
+                          label: language === 'tr' ? item.labelTr : item.labelEn,
+                          icon: item.icon === 'chart' ? TrendingUp : item.icon === 'users' ? Users : item.icon === 'link' ? Link2 : Table2,
+                          query: language === 'tr' ? item.promptTr : item.promptEn,
+                        }))
+                      : [
+                          { label: t.dashboard.chips.sales, icon: TrendingUp, query: language === 'tr' ? 'Son 30 gündeki toplam satışları göster' : 'Show total sales in the last 30 days' },
+                          { label: t.dashboard.chips.orders, icon: Users, query: language === 'tr' ? 'En çok sipariş veren 5 müşteriyi listele' : 'List top 5 customers with most orders' },
+                          { label: t.dashboard.chips.stock, icon: PackageSearch, query: language === 'tr' ? 'Hangi kategorilerde stoklar kritik seviyede?' : 'Which categories have critical stock levels?' }
+                        ]
+                    ).map((chip) => (
                       <button 
                         key={chip.label}
                         onClick={() => handleSubmit(chip.query)} 
@@ -514,6 +589,15 @@ export function Dashboard() {
           onModeChange={setMode} 
           initialValue={selectedQuery}
           activeDbName={activeDatabase?.dbName || ""}
+          topSlot={
+            <ConnectionSwitcher
+              apiEndpoint={API_ENDPOINT}
+              activeDatabase={activeDatabase}
+              onSwitchSuccess={handleDatabaseConnect}
+              refreshTrigger={profileRefreshKey}
+              openDirection="up"
+            />
+          }
         />
       </div>
 
@@ -528,7 +612,10 @@ export function Dashboard() {
 
       <AdminPanel 
         isOpen={isAdminOpen} 
-        onClose={() => setIsAdminOpen(false)} 
+        onClose={() => {
+          setIsAdminOpen(false);
+          setProfileRefreshKey((k) => k + 1);
+        }} 
       />
 
       <DevPanel

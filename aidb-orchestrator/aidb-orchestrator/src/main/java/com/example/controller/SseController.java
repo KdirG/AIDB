@@ -50,4 +50,14 @@ public class SseController {
             }
         }
     }
+
+    public static void completeAndRemove(String requestId) {
+        SseEmitter emitter = emitters.remove(requestId);
+        if (emitter != null) {
+            try {
+                emitter.complete();
+            } catch (Exception ignored) {
+            }
+        }
+    }
 }

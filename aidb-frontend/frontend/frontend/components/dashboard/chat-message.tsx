@@ -5,8 +5,9 @@ import { User, Bot, AlertCircle, Loader2, ShieldAlert, AlertTriangle } from 'luc
 import type { ChatMessage } from '@/lib/types'
 import { ResultCard } from './result-card'
 import { cn } from '@/lib/utils'
+import { useI18n } from '@/lib/i18n-context'
 
-const Plot = dynamic(() => import('react-plotly.js'), {
+const Plot = dynamic<any>(() => import('react-plotly.js'), {
   ssr: false,
   loading: () => (
     <div className="h-64 w-full flex flex-col items-center justify-center bg-secondary/20 rounded-xl border border-dashed border-border/50 animate-pulse">
@@ -23,6 +24,8 @@ interface ChatMessageProps {
 }
 
 export function ChatMessageBubble({ message, onGenerateChart, onRestoreAction }: ChatMessageProps) {
+  const { language } = useI18n()
+  const isTr = language === 'tr'
   const isUser = message.role === 'user'
 
   const isUserSystemAction = isUser && (
@@ -105,7 +108,7 @@ export function ChatMessageBubble({ message, onGenerateChart, onRestoreAction }:
       <div className={cn('flex-1 max-w-[85%] space-y-2', isUser ? 'items-end text-right' : 'items-start text-left')}>
         {/* Adlandırma / Saat (Sadece hoverda göster) */}
         <div className={cn("text-[11px] font-medium text-muted-foreground px-1 space-x-2 flex", isUser && "justify-end")}>
-           <span className="font-semibold text-foreground/80">{isUser ? 'Siz' : 'AIDB Intelligence'}</span>
+           <span className="font-semibold text-foreground/80">{isUser ? (isTr ? 'Siz' : 'You') : 'AIDB Intelligence'}</span>
            <span className="opacity-0 group-hover:opacity-100 transition-opacity">
             {message.timestamp.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
            </span>
@@ -124,21 +127,21 @@ export function ChatMessageBubble({ message, onGenerateChart, onRestoreAction }:
           {message.isLoading ? (
             <div className="flex items-center gap-2 text-muted-foreground">
               <Loader2 className="w-4 h-4 animate-spin" />
-              <span>Veriler analiz ediliyor...</span>
+              <span>{isTr ? 'Veriler analiz ediliyor...' : 'Analyzing data...'}</span>
             </div>
           ) : (
             <>
               {message.isFailover && (
                 <div className="flex items-center gap-1.5 text-amber-500 mb-2 text-xs font-bold uppercase tracking-wide">
                   <AlertCircle className="w-3.5 h-3.5" />
-                  <span>Doğrudan SQL Yürütme Modu</span>
+                  <span>{isTr ? 'Doğrudan SQL Yürütme Modu' : 'Direct SQL Execution Mode'}</span>
                 </div>
               )}
               <div className="whitespace-pre-wrap">
                 {message.content.startsWith('[SYSTEM_ARCHIVE]') 
-                  ? "Sistem Arşiv Geçmişi (Temporal History) yükleniyor..." 
+                  ? (isTr ? "Sistem Arşiv Geçmişi (Temporal History) yükleniyor..." : "Loading System Archive (Temporal History)...")
                   : message.content.startsWith('[SYSTEM_RESTORE]')
-                    ? "Sistem Geri Yükleme Protokolü (Native Restore) hazırlanıyor..."
+                    ? (isTr ? "Sistem Geri Yükleme Protokolü (Native Restore) hazırlanıyor..." : "Preparing System Restore Protocol (Native Restore)...")
                     : message.content}
               </div>
             </>

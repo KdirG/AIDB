@@ -14,6 +14,13 @@ export const metadata: Metadata = {
   title: 'AIDB: AI Assisted Database Manager',
   description: 'AI-powered data analytics platform with natural language SQL generation',
   generator: 'v0.app',
+  icons: {
+    icon: [
+      { url: '/logo.png', type: 'image/png' },
+      { url: '/icon-light-32x32.png', sizes: '32x32', type: 'image/png' },
+    ],
+    apple: '/apple-icon.png',
+  },
 }
 
 export const viewport: Viewport = {

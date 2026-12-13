@@ -16,6 +16,7 @@ export interface ChatMessage {
   executionTime?: number // Sorgu çalışma süresi (ms)
   rowCount?: number      // Taranan/Dönen satır sayısı
   showChart?: boolean    // Grafik gösterim durumu
+  isAwaitingApproval?: boolean // DML/DDL onay bekleme durumu
 }
 
 /**

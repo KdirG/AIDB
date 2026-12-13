@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.log
+.venv/
+venv/
+vanna_storage/
+.pytest_cache/
+tests/
+.git/
+.DS_Store
