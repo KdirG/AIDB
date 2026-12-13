@@ -8,7 +8,7 @@ import { ActionBar } from './action-bar'
 import { VersionPanel } from './version-panel'
 import { cn } from '@/lib/utils'
 import { useI18n } from '@/lib/i18n-context'
-import { API_ENDPOINT } from '@/lib/config'
+import { getApiEndpoint } from '@/lib/config'
 
 interface ResultCardProps {
   sql: string
@@ -38,7 +38,7 @@ export function ResultCard({ sql, data, onGenerateChart, onRestoreAction, execut
       const activeDb = localStorage.getItem('aidb_active_db')
       const dbId = activeDb ? parseInt(activeDb) : null
 
-      const res = await fetch(`${API_ENDPOINT}/api/v1/history`, {
+      const res = await fetch(`${getApiEndpoint()}/api/v1/history`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -55,7 +55,7 @@ export function ResultCard({ sql, data, onGenerateChart, onRestoreAction, execut
       const { requestId } = await res.json();
 
       // SSE Dinleyicisi aç
-      const evtSource = new EventSource(`${API_ENDPOINT}/api/sse/subscribe/${requestId}`);
+      const evtSource = new EventSource(`${getApiEndpoint()}/api/sse/subscribe/${requestId}`);
       
       evtSource.addEventListener("query_result", (event: any) => {
         try {

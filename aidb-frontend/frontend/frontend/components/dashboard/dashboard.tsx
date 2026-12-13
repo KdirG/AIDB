@@ -18,7 +18,7 @@ import type { DynamicSuggestion, DatabaseMetadata } from './database-modal'
 import { ConnectionSwitcher } from './connection-switcher'
 import { useI18n } from '@/lib/i18n-context'
 import { cn } from '@/lib/utils'
-import { API_ENDPOINT } from '@/lib/config'
+import { getApiEndpoint } from '@/lib/config'
 
 export function Dashboard() {
   const router = useRouter()
@@ -68,7 +68,7 @@ export function Dashboard() {
     const token = localStorage.getItem('token')
     if (!token) return
     try {
-      const response = await fetch(`${API_ENDPOINT}/api/v1/history`, {
+      const response = await fetch(`${getApiEndpoint()}/api/v1/history`, {
         headers: { 'Authorization': `Bearer ${token}` }
       });
       if (response.ok) {
@@ -139,7 +139,7 @@ export function Dashboard() {
           bodyPayload.editedSql = pendingApproval.sql;
       }
 
-      const response = await fetch(`${API_ENDPOINT}${endpoint}`, {
+      const response = await fetch(`${getApiEndpoint()}${endpoint}`, {
         method: 'POST',
         headers: { 
           'Content-Type': 'application/json',
@@ -185,7 +185,7 @@ export function Dashboard() {
     if (reqIdToCancel) {
       const token = localStorage.getItem('token');
       if (token) {
-        fetch(`${API_ENDPOINT}/api/v1/query/cancel/${reqIdToCancel}`, {
+        fetch(`${getApiEndpoint()}/api/v1/query/cancel/${reqIdToCancel}`, {
           method: 'POST',
           headers: { 'Authorization': `Bearer ${token}` }
         }).catch(err => console.error("[AIDB] İptal isteği hatası:", err));
@@ -257,7 +257,7 @@ export function Dashboard() {
     setMessages(prev => [...prev, userMessage, loadingMessage])
     setIsLoading(true)
 
-    const eventSource = new EventSource(`${API_ENDPOINT}/api/sse/subscribe/${requestId}`);
+    const eventSource = new EventSource(`${getApiEndpoint()}/api/sse/subscribe/${requestId}`);
     eventSourceRef.current = eventSource;
 
     eventSource.addEventListener("query_result", (event: any) => {
@@ -359,7 +359,7 @@ export function Dashboard() {
 
     // ✨ ASIL KRİTİK İSTEK KISMI ✨
     try {
-      const response = await fetch(`${API_ENDPOINT}/api/v1/query`, {
+      const response = await fetch(`${getApiEndpoint()}/api/v1/query`, {
         method: 'POST',
         headers: { 
           'Content-Type': 'application/json',
@@ -477,7 +477,7 @@ export function Dashboard() {
       <Sidebar
         queryHistory={queryHistory}
         onSelectQuery={handleSelectQuery}
-        apiEndpoint={API_ENDPOINT}
+        apiEndpoint={getApiEndpoint()}
         onDatabaseConnect={handleDatabaseConnect}
         isDbConnected={metrics.dbConnected}
         onOpenAnalytics={() => setIsAnalyticsOpen(true)}
@@ -591,7 +591,7 @@ export function Dashboard() {
           activeDbName={activeDatabase?.dbName || ""}
           topSlot={
             <ConnectionSwitcher
-              apiEndpoint={API_ENDPOINT}
+              apiEndpoint={getApiEndpoint()}
               activeDatabase={activeDatabase}
               onSwitchSuccess={handleDatabaseConnect}
               refreshTrigger={profileRefreshKey}
@@ -621,13 +621,13 @@ export function Dashboard() {
       <DevPanel
         isOpen={isDevOpen}
         onClose={() => setIsDevOpen(false)}
-        apiEndpoint={API_ENDPOINT}
+        apiEndpoint={getApiEndpoint()}
       />
 
       <StoragePanel
         isOpen={isStorageOpen}
         onClose={() => setIsStorageOpen(false)}
-        apiEndpoint={API_ENDPOINT}
+        apiEndpoint={getApiEndpoint()}
         activeDbName={activeDatabase?.dbName || null}
         activeDbId={activeDatabase?.id || null}
         connectionUrl={activeDatabase?.connectionUrl || null}

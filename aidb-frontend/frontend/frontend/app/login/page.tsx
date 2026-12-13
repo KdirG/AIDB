@@ -1,13 +1,18 @@
 'use client'
 
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
 import Image from 'next/image'
 import { useRouter } from 'next/navigation'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { Loader2, Lock, User, AlertCircle, Globe, Check } from 'lucide-react'
+import { Loader2, Lock, User, AlertCircle, Globe, Check, Server, Cloud, Laptop, ChevronDown } from 'lucide-react'
 import { useI18n } from '@/lib/i18n-context'
-import { API_ENDPOINT } from '@/lib/config'
+import {
+  getApiEndpoint,
+  setApiEndpoint,
+  DEFAULT_LOCAL_API_URL,
+  DEFAULT_AWS_API_URL,
+} from '@/lib/config'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -20,17 +25,31 @@ export default function LoginPage() {
   const isTr = language === 'tr'
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
+  const [serverUrl, setServerUrl] = useState(DEFAULT_LOCAL_API_URL)
+  const [showServerConfig, setShowServerConfig] = useState(false)
   const [isLoading, setIsLoading] = useState(false)
   const [error, setError] = useState('')
   const router = useRouter()
+
+  useEffect(() => {
+    setServerUrl(getApiEndpoint())
+  }, [])
+
+  const handleSelectServer = (url: string) => {
+    setServerUrl(url)
+    setApiEndpoint(url)
+    setError('')
+  }
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault()
     setIsLoading(true)
     setError('')
 
+    const activeEndpoint = setApiEndpoint(serverUrl)
+
     try {
-      const response = await fetch(`${API_ENDPOINT}/api/v1/auth/login`, {
+      const response = await fetch(`${activeEndpoint}/api/v1/auth/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username, password }),
@@ -50,11 +69,18 @@ export default function LoginPage() {
         setError(data.message || (isTr ? 'Giriş yapılamadı. Bilgilerinizi kontrol edin.' : 'Login failed. Please check your credentials.'))
       }
     } catch (err) {
-      setError(isTr ? 'Sunucuya bağlanılamadı. Backend kapalı olabilir.' : 'Could not connect to server. Backend may be offline.')
+      setError(
+        isTr
+          ? `Sunucuya bağlanılamadı (${activeEndpoint}). Backend kapalı veya erişilemez olabilir.`
+          : `Could not connect to server (${activeEndpoint}). Backend may be offline.`
+      )
     } finally {
       setIsLoading(false)
     }
   }
+
+  const isLocal = serverUrl === DEFAULT_LOCAL_API_URL
+  const isAws = serverUrl === DEFAULT_AWS_API_URL
 
   return (
     <div className="min-h-screen w-full flex items-center justify-center bg-background relative overflow-hidden font-sans">
@@ -137,8 +163,8 @@ export default function LoginPage() {
 
             {error && (
               <div className="flex items-center gap-2 p-3 rounded-lg bg-destructive/10 border border-destructive/20 text-destructive text-xs font-medium animate-in slide-in-from-top-1">
-                <AlertCircle className="w-4 h-4" />
-                {error}
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{error}</span>
               </div>
             )}
 
@@ -158,7 +184,63 @@ export default function LoginPage() {
             </Button>
           </form>
 
-          <div className="pt-4 border-t border-glass-border">
+          {/* Dinamik Sunucu Seçici (Yerel / AWS / Özel) */}
+          <div className="pt-3 border-t border-glass-border space-y-2.5">
+            <button
+              type="button"
+              onClick={() => setShowServerConfig(!showServerConfig)}
+              className="w-full flex items-center justify-between text-[11px] font-semibold text-muted-foreground hover:text-foreground transition-colors px-1"
+            >
+              <span className="flex items-center gap-1.5 truncate">
+                <Server className="w-3.5 h-3.5 text-primary shrink-0" />
+                <span>{isTr ? 'Sunucu:' : 'Server:'}</span>
+                <span className="font-mono text-foreground/80 truncate">
+                  {isAws ? 'AWS Cloud' : isLocal ? (isTr ? 'Yerel (localhost)' : 'Local (localhost)') : serverUrl}
+                </span>
+              </span>
+              <ChevronDown className={`w-3.5 h-3.5 shrink-0 transition-transform ${showServerConfig ? 'rotate-180' : ''}`} />
+            </button>
+
+            {showServerConfig && (
+              <div className="space-y-2.5 pt-1 animate-in fade-in slide-in-from-top-1 duration-200">
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleSelectServer(DEFAULT_LOCAL_API_URL)}
+                    className={`flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-xl border text-xs font-bold transition-all ${
+                      isLocal
+                        ? 'bg-primary/15 border-primary/50 text-primary'
+                        : 'bg-input/20 border-border/50 text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    <Laptop className="w-3.5 h-3.5" />
+                    {isTr ? 'Yerel' : 'Local'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectServer(DEFAULT_AWS_API_URL)}
+                    className={`flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-xl border text-xs font-bold transition-all ${
+                      isAws
+                        ? 'bg-primary/15 border-primary/50 text-primary'
+                        : 'bg-input/20 border-border/50 text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    <Cloud className="w-3.5 h-3.5" />
+                    AWS Cloud
+                  </button>
+                </div>
+                <Input
+                  type="url"
+                  value={serverUrl}
+                  onChange={(e) => handleSelectServer(e.target.value)}
+                  placeholder="http://16.171.13.25:8089"
+                  className="h-9 text-xs font-mono bg-input/20"
+                />
+              </div>
+            )}
+          </div>
+
+          <div className="pt-2 border-t border-glass-border">
             <p className="text-center text-[10px] text-muted-foreground uppercase tracking-tighter">
               {isTr ? 'Kadir Göçer © 2026 AIDB Projesi' : 'Kadir Göçer © 2026 AIDB Project'}
             </p>

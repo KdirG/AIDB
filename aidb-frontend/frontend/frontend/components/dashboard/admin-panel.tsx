@@ -3,7 +3,7 @@ import { useState, useEffect } from 'react'
 import { X, ShieldCheck, Database, Plus, CheckCircle2, AlertCircle, HardDrive, KeyRound, UserMinus, ShieldAlert, Cpu, Save } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useI18n } from '@/lib/i18n-context'
-import { API_ENDPOINT } from '@/lib/config'
+import { getApiEndpoint } from '@/lib/config'
 import { DbBrandIcon } from './db-icons'
 
 interface AdminPanelProps {
@@ -91,7 +91,7 @@ export function AdminPanel({ isOpen, onClose }: AdminPanelProps) {
       ...newDb,
       connectionUrl: buildJdbcUrl()
     }
-    const res = await fetchWithAuth(`${API_ENDPOINT}/api/admin/databases`, { method: 'POST', body: JSON.stringify(finalDb) })
+    const res = await fetchWithAuth(`${getApiEndpoint()}/api/admin/databases`, { method: 'POST', body: JSON.stringify(finalDb) })
     if (res.ok) { 
       setStatus({type:'success', msg: t.admin.successMsg}); 
       loadData(); 
@@ -115,9 +115,9 @@ export function AdminPanel({ isOpen, onClose }: AdminPanelProps) {
   const loadData = async () => {
     try {
       const [u, d, aiList] = await Promise.all([
-        fetchWithAuth(`${API_ENDPOINT}/api/admin/users`), 
-        fetchWithAuth(`${API_ENDPOINT}/api/admin/databases`),
-        fetchWithAuth(`${API_ENDPOINT}/api/admin/ai-configs`),
+        fetchWithAuth(`${getApiEndpoint()}/api/admin/users`), 
+        fetchWithAuth(`${getApiEndpoint()}/api/admin/databases`),
+        fetchWithAuth(`${getApiEndpoint()}/api/admin/ai-configs`),
       ])
       if (u.ok && d.ok) { 
         setUsers(await u.json()); 
@@ -134,7 +134,7 @@ export function AdminPanel({ isOpen, onClose }: AdminPanelProps) {
   const handleAddAiProfile = async () => {
     setIsSavingAi(true)
     try {
-      const res = await fetchWithAuth(`${API_ENDPOINT}/api/admin/ai-configs`, {
+      const res = await fetchWithAuth(`${getApiEndpoint()}/api/admin/ai-configs`, {
         method: 'POST',
         body: JSON.stringify({
           profileName: aiConfig.profileName,
@@ -170,7 +170,7 @@ export function AdminPanel({ isOpen, onClose }: AdminPanelProps) {
   }
 
   const handleActivateAiProfile = async (id: number) => {
-    const res = await fetchWithAuth(`${API_ENDPOINT}/api/admin/ai-configs/${id}/activate`, { method: 'POST' })
+    const res = await fetchWithAuth(`${getApiEndpoint()}/api/admin/ai-configs/${id}/activate`, { method: 'POST' })
     if (res.ok) {
       const activated = await res.json()
       setStatus({
@@ -182,7 +182,7 @@ export function AdminPanel({ isOpen, onClose }: AdminPanelProps) {
   }
 
   const handleDeleteAiProfile = async (id: number) => {
-    const res = await fetchWithAuth(`${API_ENDPOINT}/api/admin/ai-configs/${id}`, { method: 'DELETE' })
+    const res = await fetchWithAuth(`${getApiEndpoint()}/api/admin/ai-configs/${id}`, { method: 'DELETE' })
     if (res.ok) {
       setStatus({ type: 'success', msg: isTr ? 'Model profili silindi.' : 'Model profile deleted.' })
       loadData()
@@ -193,7 +193,7 @@ export function AdminPanel({ isOpen, onClose }: AdminPanelProps) {
 
   const handleAssignDb = async (userId: number, dbId: string) => {
     if (!dbId) return
-    const res = await fetchWithAuth(`${API_ENDPOINT}/api/admin/users/${userId}/assign-db/${dbId}`, { method: 'POST' })
+    const res = await fetchWithAuth(`${getApiEndpoint()}/api/admin/users/${userId}/assign-db/${dbId}`, { method: 'POST' })
     if (res.ok) {
         setStatus({type: 'success', msg: t.admin.accessGranted});
         loadData();
@@ -201,7 +201,7 @@ export function AdminPanel({ isOpen, onClose }: AdminPanelProps) {
   }
 
   const handleRevokeDb = async (userId: number, dbId: string) => {
-    const res = await fetchWithAuth(`${API_ENDPOINT}/api/admin/users/${userId}/revoke-db/${dbId}`, { method: 'POST' })
+    const res = await fetchWithAuth(`${getApiEndpoint()}/api/admin/users/${userId}/revoke-db/${dbId}`, { method: 'POST' })
     if (res.ok) {
         setStatus({type: 'success', msg: t.admin.accessRevoked});
         loadData();
@@ -210,7 +210,7 @@ export function AdminPanel({ isOpen, onClose }: AdminPanelProps) {
 
   const handleDeleteDb = async (dbId: string) => {
     if (!confirm(t.admin.confirmDelete)) return;
-    const res = await fetchWithAuth(`${API_ENDPOINT}/api/admin/databases/${dbId}`, { method: 'DELETE' })
+    const res = await fetchWithAuth(`${getApiEndpoint()}/api/admin/databases/${dbId}`, { method: 'DELETE' })
     if (res.ok) { 
         setStatus({type:'success', msg: t.admin.deletedMsg}); 
         loadData(); 
@@ -218,7 +218,7 @@ export function AdminPanel({ isOpen, onClose }: AdminPanelProps) {
   }
 
   const handleToggleModify = async (userId: number) => {
-    const res = await fetchWithAuth(`${API_ENDPOINT}/api/admin/users/${userId}/toggle-modify`, { method: 'POST' })
+    const res = await fetchWithAuth(`${getApiEndpoint()}/api/admin/users/${userId}/toggle-modify`, { method: 'POST' })
     if (res.ok) loadData();
   }
 
