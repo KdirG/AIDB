@@ -1,32 +1,22 @@
 /** @type {import('next').NextConfig} */
+const isDockerBuild = process.env.DOCKER_BUILD === 'true';
+
 const nextConfig = {
-  // 1. Statik Export Modu: Tauri için zorunlu.
-  output: 'export', 
-  
-  // 2. Asset Prefix: Masaüstünde dosyaların göreceli (relative) yollarla 
-  // yüklenmesini sağlar. './' kullanımı her zaman en güvenlisidir.
-  assetPrefix: process.env.NODE_ENV === 'production' ? './' : '',
-  
-  // 3. Trailing Slash: Klasör yapısını korur, index.html yönlendirmelerini kolaylaştırır.
-  trailingSlash: true,
-  
-  // 4. Görsel Optimizasyonu: Statik exportta 'unoptimized' true olmalı.
+  // Tauri masaüstü için statik export; Docker web sunucusu için standart Next.js server modu
+  ...(isDockerBuild ? {} : { output: 'export' }),
+
+  // Tauri'de göreceli asset yolları; Docker web'de kök yol ('') ki /login/ altında CSS 404 vermesin
+  assetPrefix: isDockerBuild ? '' : (process.env.NODE_ENV === 'production' ? './' : ''),
+
+  trailingSlash: !isDockerBuild,
+
   images: {
     unoptimized: true,
   },
 
-  // 5. Hata Toleransı: Plotly veya karmaşık kütüphanelerdeki tip hatalarını görmezden gelir.
   typescript: {
     ignoreBuildErrors: true,
   },
-  
-  // 6. ESLint: Build sırasında lint hatalarının süreci durdurmasını engeller.
-  eslint: {
-    ignoreDuringBuilds: true,
-  },
-
-  // 7. SWC Minification: Daha hızlı build ve daha küçük dosya boyutu için.
-  swcMinify: true,
 };
 
 export default nextConfig;

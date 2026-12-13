@@ -6,6 +6,7 @@ RUN npm ci --legacy-peer-deps || npm install --legacy-peer-deps
 COPY . .
 ARG NEXT_PUBLIC_API_URL=http://localhost:8089
 ENV NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL}
+ENV DOCKER_BUILD=true
 RUN npm run build
 
 # Stage 2: Production runner
