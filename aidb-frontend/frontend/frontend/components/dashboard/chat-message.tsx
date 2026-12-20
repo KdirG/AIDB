@@ -1,7 +1,7 @@
 'use client'
 
 import dynamic from 'next/dynamic'
-import { User, Bot, AlertCircle, Loader2, ShieldAlert, AlertTriangle } from 'lucide-react'
+import { User, Bot, AlertCircle, Loader2, ShieldAlert, AlertTriangle, RotateCcw, CheckCircle2, Download } from 'lucide-react'
 import type { ChatMessage } from '@/lib/types'
 import { ResultCard } from './result-card'
 import { cn } from '@/lib/utils'
@@ -21,9 +21,12 @@ interface ChatMessageProps {
   message: ChatMessage
   onGenerateChart?: () => void
   onRestoreAction?: (prompt: string) => void
+  onUndoDml?: (auditId: number, messageId: string) => void
+  undoingAuditId?: number | null
+  onDownloadDocument?: (filename: string) => void
 }
 
-export function ChatMessageBubble({ message, onGenerateChart, onRestoreAction }: ChatMessageProps) {
+export function ChatMessageBubble({ message, onGenerateChart, onRestoreAction, onUndoDml, undoingAuditId, onDownloadDocument }: ChatMessageProps) {
   const { language } = useI18n()
   const isTr = language === 'tr'
   const isUser = message.role === 'user'
@@ -142,13 +145,73 @@ export function ChatMessageBubble({ message, onGenerateChart, onRestoreAction }:
                   ? (isTr ? "Sistem Arşiv Geçmişi (Temporal History) yükleniyor..." : "Loading System Archive (Temporal History)...")
                   : message.content.startsWith('[SYSTEM_RESTORE]')
                     ? (isTr ? "Sistem Geri Yükleme Protokolü (Native Restore) hazırlanıyor..." : "Preparing System Restore Protocol (Native Restore)...")
-                    : message.content}
+                    : isUser
+                      ? message.content
+                      : message.content
+                          .replace(/^\s*#{1,6}\s*/gm, '')
+                          .replace(/\*\*(.*?)\*\*/g, '$1')
+                          .replace(/^\s*[-*_]{3,}\s*$/gm, '')
+                          .replace(/\n{3,}/g, '\n\n')
+                          .trim()}
               </div>
             </>
           )}
         </div>
 
+        {!message.isLoading && !isUser && (() => {
+          const detected = new Set<string>(message.generatedFiles || [])
+          const textMatches = (message.content || '').match(/(?:shared-docs[\\/])?([A-Za-z0-9_.-]+\.(?:csv|txt|json|xml|md|log|pdf))/gi) || []
+          if (/(?:oluşturuldu|kaydedildi|hazırlandı|yazıldı|created|saved|generated|exported)/i.test(message.content || '')) {
+            for (const m of textMatches) {
+              const clean = m.replace(/^shared-docs[\\/]/i, '')
+              if (clean) detected.add(clean)
+            }
+          }
+          const files = Array.from(detected)
+          if (files.length === 0) return null
+          return (
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              {files.map((fname) => (
+                <button
+                  key={fname}
+                  type="button"
+                  onClick={() => onDownloadDocument?.(fname)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-primary/10 hover:bg-primary/20 border border-primary/25 text-primary text-xs font-bold transition-all active:scale-95"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>{isTr ? `Raporu İndir (${fname})` : `Download Report (${fname})`}</span>
+                </button>
+              ))}
+            </div>
+          )
+        })()}
+
         {!message.isLoading && renderChart()}
+
+        {!message.isLoading && message.dmlAuditId != null && (
+          <div className="mt-2 flex items-center gap-2">
+            {message.dmlUndone ? (
+              <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-500 text-xs font-semibold">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                {isTr ? 'Geri Alındı' : 'Undone'}
+              </span>
+            ) : (
+              <button
+                type="button"
+                disabled={undoingAuditId === message.dmlAuditId}
+                onClick={() => onUndoDml?.(message.dmlAuditId!, message.id)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-500 text-xs font-bold transition-all active:scale-95 disabled:opacity-50"
+              >
+                {undoingAuditId === message.dmlAuditId ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <RotateCcw className="w-3.5 h-3.5" />
+                )}
+                {isTr ? 'Geri Al' : 'Undo'}
+              </button>
+            )}
+          </div>
+        )}
 
         {!message.isLoading && message.sql && !message.isAwaitingApproval && (
           <div className="mt-4 w-full">
@@ -156,6 +219,8 @@ export function ChatMessageBubble({ message, onGenerateChart, onRestoreAction }:
               sql={message.sql} 
               data={message.data || []} 
               executionTime={message.executionTime} 
+              totalTime={message.totalTime}
+              cacheHit={message.cacheHit}
               rowCount={message.rowCount} 
               onGenerateChart={onGenerateChart}
               onRestoreAction={onRestoreAction}

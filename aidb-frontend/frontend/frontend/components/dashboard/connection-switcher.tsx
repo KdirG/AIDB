@@ -4,7 +4,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react'
 import { ChevronDown, Check, Loader2, Database, RefreshCw } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useI18n } from '@/lib/i18n-context'
-import { useToast } from '@/components/ui/use-toast'
+import { useToast } from '@/hooks/use-toast'
 import { DbBrandIcon } from './db-icons'
 import type { DatabaseMetadata } from './database-modal'
 
@@ -83,6 +83,65 @@ export function ConnectionSwitcher({
     setSwitchingId(profile.id)
     setIsOpen(false)
 
+    const requestId = crypto.randomUUID()
+    const es = new EventSource(`${apiEndpoint}/api/sse/subscribe/${requestId}`)
+    const timer = setTimeout(() => {
+      es.close()
+      setSwitchingId(null)
+      toast({
+        title: isTr ? 'Bağlantı Zaman Aşımı' : 'Connection Timeout',
+        description: isTr ? `${profile.dbName} yanıt vermedi.` : `${profile.dbName} did not respond.`,
+        variant: 'destructive',
+      })
+    }, 30000)
+
+    es.addEventListener('query_result', (ev: any) => {
+      clearTimeout(timer)
+      try {
+        const parsed = JSON.parse(ev.data)
+        if (parsed.status === 'SUCCESS') {
+          const suggestions = Array.isArray(parsed.resultData) ? parsed.resultData : []
+          onSwitchSuccess({
+            id: profile.id,
+            dbName: profile.dbName,
+            dbType: profile.dbType,
+            connectionUrl: profile.connectionUrl,
+            suggestions,
+          })
+          toast({
+            title: isTr ? 'Veritabanı Değiştirildi' : 'Database Switched',
+            description: isTr
+              ? `${profile.dbName} (${profile.dbType.toUpperCase()}) bağlantısı aktif.`
+              : `Connected to ${profile.dbName} (${profile.dbType.toUpperCase()}).`,
+          })
+        } else {
+          toast({
+            title: isTr ? 'Bağlantı Hatası' : 'Connection Error',
+            description: parsed.errorMessage || (isTr ? 'Bağlantı başarısız.' : 'Connection failed.'),
+            variant: 'destructive',
+          })
+        }
+      } catch {
+        // ignore
+      } finally {
+        es.close()
+        setSwitchingId(null)
+      }
+    })
+
+    es.onerror = () => {
+      clearTimeout(timer)
+      es.close()
+      setSwitchingId(null)
+      toast({
+        title: isTr ? 'Bağlantı Hatası' : 'Connection Error',
+        description: isTr
+          ? `${profile.dbName} için sunucu yanıt akışı (SSE) kesildi.`
+          : `Server event stream (SSE) interrupted for ${profile.dbName}.`,
+        variant: 'destructive',
+      })
+    }
+
     try {
       const res = await fetch(`${apiEndpoint}/api/v1/connect`, {
         method: 'POST',
@@ -90,68 +149,18 @@ export function ConnectionSwitcher({
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ dbId: profile.id, type: 'CONNECT', language }),
+        body: JSON.stringify({ requestId, dbId: profile.id, type: 'CONNECT', language }),
       })
 
       if (!res.ok) {
+        clearTimeout(timer)
+        es.close()
         const errData = await res.json().catch(() => ({}))
         throw new Error(errData.error || (isTr ? 'Bağlantı başlatılamadı.' : 'Failed to initiate connection.'))
       }
-
-      const data = await res.json()
-      if (!data.requestId) throw new Error('requestId missing')
-
-      const es = new EventSource(`${apiEndpoint}/api/sse/subscribe/${data.requestId}`)
-      const timer = setTimeout(() => {
-        es.close()
-        setSwitchingId(null)
-        toast({
-          title: isTr ? 'Bağlantı Zaman Aşımı' : 'Connection Timeout',
-          description: isTr ? `${profile.dbName} yanıt vermedi.` : `${profile.dbName} did not respond.`,
-          variant: 'destructive',
-        })
-      }, 25000)
-
-      es.addEventListener('query_result', (ev: any) => {
-        clearTimeout(timer)
-        try {
-          const parsed = JSON.parse(ev.data)
-          if (parsed.status === 'SUCCESS') {
-            const suggestions = Array.isArray(parsed.resultData) ? parsed.resultData : []
-            onSwitchSuccess({
-              id: profile.id,
-              dbName: profile.dbName,
-              dbType: profile.dbType,
-              connectionUrl: profile.connectionUrl,
-              suggestions,
-            })
-            toast({
-              title: isTr ? 'Veritabanı Değiştirildi' : 'Database Switched',
-              description: isTr
-                ? `${profile.dbName} (${profile.dbType.toUpperCase()}) bağlantısı aktif.`
-                : `Connected to ${profile.dbName} (${profile.dbType.toUpperCase()}).`,
-            })
-          } else {
-            toast({
-              title: isTr ? 'Bağlantı Hatası' : 'Connection Error',
-              description: parsed.errorMessage || (isTr ? 'Bağlantı başarısız.' : 'Connection failed.'),
-              variant: 'destructive',
-            })
-          }
-        } catch {
-          // ignore
-        } finally {
-          es.close()
-          setSwitchingId(null)
-        }
-      })
-
-      es.onerror = () => {
-        clearTimeout(timer)
-        es.close()
-        setSwitchingId(null)
-      }
     } catch (err: any) {
+      clearTimeout(timer)
+      es.close()
       setSwitchingId(null)
       toast({
         title: isTr ? 'Bağlantı Hatası' : 'Connection Error',
