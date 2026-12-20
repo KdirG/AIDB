@@ -2,12 +2,19 @@ package com.example.core.command;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.regex.Pattern;
 
 /**
  * Mimarideki "İstek Paketleme (Command Pattern)" katmanının ana oyuncusudur.
  * Kullanıcının ham prompt'unu ve güvenlik metadatalarını Python Worker'a taşır.
+ * Sorgu UPDATE veya DELETE ise akışı kilitlemesiz DryRunDmlCommand'a yönlendirir.
  */
 public class SqlQueryCommand extends BaseCommand {
+
+    private static final Pattern DML_UPDATE_OR_DELETE_PATTERN = Pattern.compile(
+            "^\\s*(?:UPDATE\\s+[\\w\\[\\]\"`\\.]+\\s+SET\\b|DELETE\\s+FROM\\b)",
+            Pattern.CASE_INSENSITIVE | Pattern.DOTALL
+    );
 
     private String rawPrompt;           // Kullanıcının TR/EN sorusu
     private String targetDbType;        // "mssql", "postgresql" vb.
@@ -76,6 +83,35 @@ public class SqlQueryCommand extends BaseCommand {
     public void setLlmBaseUrl(String llmBaseUrl) { this.llmBaseUrl = llmBaseUrl; }
     public String getLlmApiKey() { return llmApiKey; }
     public void setLlmApiKey(String llmApiKey) { this.llmApiKey = llmApiKey; }
+
+    /**
+     * Komut içindeki sorgunun doğrudan UPDATE veya DELETE DML ifadesi olup olmadığını kontrol eder.
+     */
+    public boolean isDmlMutationQuery() {
+        String candidate = (generatedSql != null && !generatedSql.trim().isEmpty())
+                ? generatedSql
+                : rawPrompt;
+        if (candidate == null || candidate.trim().isEmpty()) {
+            return false;
+        }
+        return DML_UPDATE_OR_DELETE_PATTERN.matcher(candidate).find();
+    }
+
+    /**
+     * Sorgu UPDATE veya DELETE ise akışı DryRunDmlCommand nesnesine yönlendirir;
+     * aksi halde mevcut SqlQueryCommand ile devam eder.
+     */
+    public BaseCommand resolveExecutionCommand() {
+        if (isDmlMutationQuery()) {
+            return DryRunDmlCommand.fromSqlQueryCommand(this);
+        }
+        return this;
+    }
+
+    public DryRunDmlCommand routeToDryRunIfDml() {
+        BaseCommand resolved = resolveExecutionCommand();
+        return (resolved instanceof DryRunDmlCommand) ? (DryRunDmlCommand) resolved : null;
+    }
 
     @Override
     public String toString() {
