@@ -388,5 +388,5 @@ Contributions are welcome. To keep changes clean and reviewable:
 1. Fork the repository and create a feature or bugfix branch from `main`.
 2. Keep pull requests focused on one logical change.
 3. Add or update unit/integration tests for any change affecting SQL generation, AST verification, DML dry-run/undo, or security checks, and verify that Python, Java, and TypeScript checks pass before opening a PR.
-4. Follow the repository style rules in `AGENTS.md`: do not use Unicode emojis in UI strings, logs, comments, API responses, or documentation (use plain text and `lucide-react` icons in the frontend).
+4. Do not use Unicode emojis in UI strings, logs, comments, API responses, or documentation (use plain text and `lucide-react` icons in the frontend).
 5. Never commit real API keys, database passwords, or compiled binary artifacts.

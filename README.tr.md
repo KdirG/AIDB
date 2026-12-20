@@ -388,5 +388,5 @@ Projeye katkıda bulunmak için aşağıdaki adımları izleyebilirsiniz:
 1. Depoyu fork edin ve `main` dalından özellik veya hata düzeltme dalı oluşturun.
 2. Pull request'leri tek bir mantıksal değişiklikle sınırlı tutun.
 3. SQL üretimi, AST doğrulaması, DML Dry-Run/Undo veya güvenlik kontrollerini etkileyen değişikliklerde ilgili testleri ekleyin ve PR açmadan önce Python, Java ve TypeScript kontrollerinin geçtiğini doğrulayın.
-4. `AGENTS.md` dosyasındaki kurala uyun: arayüz metinlerinde, loglarda, yorumlarda, API mesajlarında ve dokümantasyonda Unicode emoji kullanmayın (arayüzde `lucide-react` ikonları ve düz metin tercih edin).
+4. Arayüz metinlerinde, loglarda, yorumlarda, API mesajlarında ve dokümantasyonda Unicode emoji kullanmayın (arayüzde `lucide-react` ikonları ve düz metin tercih edin).
 5. Gerçek API anahtarlarını, veritabanı şifrelerini veya derlenmiş ikili dosyaları depoya eklemeyin.
