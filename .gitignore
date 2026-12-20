@@ -47,10 +47,11 @@ vanna_storage/
 **/vanna_storage/
 chroma.sqlite3
 
-# Logs & OS Artifacts
+# Logs & OS / Office Artifacts
 *.log
 .DS_Store
 Thumbs.db
+~$*
 
 # Local Assistant Rules
 AGENTS.md
