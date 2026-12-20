@@ -11,9 +11,13 @@ import { AdminPanel } from './admin-panel'
 import { DevPanel } from './dev-panel'
 import { StoragePanel } from './storage-panel'
 import { ResultCard } from './result-card'
-import type { ChatMessage, QueryHistoryItem, MetricsData } from '@/lib/types'
-import { useToast } from '@/components/ui/use-toast'
-import { TrendingUp, Users, PackageSearch, Table2, Link2 } from 'lucide-react'
+import { DmlDryRunCard } from './dml-dry-run-card'
+import { DocumentImportCard, type DocumentImportPlan, type DocumentImportOperation } from './document-import-card'
+import { DocumentsDrawer, type WorkspaceDocument } from './documents-drawer'
+import { HeldQueriesDrawer, type HeldQueryItem } from './held-queries-drawer'
+import type { ChatMessage, QueryHistoryItem, MetricsData, DmlDryRunResult } from '@/lib/types'
+import { useToast } from '@/hooks/use-toast'
+import { TrendingUp, Users, PackageSearch, Table2, Link2, FolderOpen, Upload, Clock } from 'lucide-react'
 import type { DynamicSuggestion, DatabaseMetadata } from './database-modal'
 import { ConnectionSwitcher } from './connection-switcher'
 import { useI18n } from '@/lib/i18n-context'
@@ -42,10 +46,25 @@ export function Dashboard() {
   const [profileRefreshKey, setProfileRefreshKey] = useState(0);
 
   const [pendingApproval, setPendingApproval] = useState<{sql: string, id: string, data?: any[], answer?: string} | null>(null);
+  const [pendingDryRun, setPendingDryRun] = useState<DmlDryRunResult | null>(null);
+  const [pendingDocImport, setPendingDocImport] = useState<DocumentImportPlan | null>(null);
+  const [isDryRunBusy, setIsDryRunBusy] = useState(false);
+  const [dryRunError, setDryRunError] = useState<string | null>(null);
+  const [undoingAuditId, setUndoingAuditId] = useState<number | null>(null);
   const [isAnalyticsOpen, setIsAnalyticsOpen] = useState(false)
   const [isAdminOpen, setIsAdminOpen] = useState(false) 
   const [isDevOpen, setIsDevOpen] = useState(false) 
   const [isStorageOpen, setIsStorageOpen] = useState(false)
+  const [isDocsDrawerOpen, setIsDocsDrawerOpen] = useState(false)
+  const [isHeldDrawerOpen, setIsHeldDrawerOpen] = useState(false)
+  const [heldQueries, setHeldQueries] = useState<HeldQueryItem[]>([])
+  const [busyHeldItemId, setBusyHeldItemId] = useState<string | null>(null)
+  const [activeHeldItemId, setActiveHeldItemId] = useState<string | null>(null)
+  const [documents, setDocuments] = useState<WorkspaceDocument[]>([])
+  const [activeDocument, setActiveDocument] = useState<string | null>(null)
+  const [isLoadingDocs, setIsLoadingDocs] = useState(false)
+  const [isUploadingDoc, setIsUploadingDoc] = useState(false)
+  const [isDraggingFile, setIsDraggingFile] = useState(false)
 
   const [metrics, setMetrics] = useState<{ dbConnected: boolean }>({
     dbConnected: false,
@@ -61,6 +80,20 @@ export function Dashboard() {
   const scrollToBottom = useCallback(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [])
+
+  const closeActiveEventSource = useCallback(() => {
+    if (eventSourceRef.current) {
+      eventSourceRef.current.close()
+      eventSourceRef.current = null
+    }
+    activeRequestIdRef.current = null
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      closeActiveEventSource()
+    }
+  }, [closeActiveEventSource])
 
   useEffect(() => { scrollToBottom() }, [messages, scrollToBottom])
 
@@ -82,6 +115,117 @@ export function Dashboard() {
     }
   }, [router]);
 
+  const loadDocuments = useCallback(async () => {
+    const token = localStorage.getItem('token')
+    if (!token) return
+    setIsLoadingDocs(true)
+    try {
+      const response = await fetch(`${getApiEndpoint()}/api/docs/list`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      if (response.ok) {
+        const data = await response.json()
+        if (Array.isArray(data)) setDocuments(data)
+      }
+    } catch {
+      // ignore if backend not ready
+    } finally {
+      setIsLoadingDocs(false)
+    }
+  }, [])
+
+  const handleUploadDocument = useCallback(async (file: File) => {
+    const token = localStorage.getItem('token')
+    if (!token) { router.push('/login'); return }
+    setIsUploadingDoc(true)
+    try {
+      const formData = new FormData()
+      formData.append('file', file)
+      const response = await fetch(`${getApiEndpoint()}/api/docs/upload`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        body: formData,
+      })
+      const data = await response.json().catch(() => ({}))
+      if (!response.ok) {
+        throw new Error(data.error || (language === 'tr' ? 'Belge yüklenemedi.' : 'Failed to upload document.'))
+      }
+      const uploadedName = data.filename || file.name
+      setActiveDocument(uploadedName)
+      loadDocuments()
+      toast({
+        title: language === 'tr' ? 'Belge Yüklendi' : 'Document Uploaded',
+        description: language === 'tr'
+          ? `${uploadedName} sohbete eklendi.`
+          : `${uploadedName} attached to chat.`,
+      })
+    } catch (err: any) {
+      toast({
+        title: language === 'tr' ? 'Yükleme Hatası' : 'Upload Error',
+        description: err?.message || 'Error',
+        variant: 'destructive',
+      })
+    } finally {
+      setIsUploadingDoc(false)
+    }
+  }, [language, loadDocuments, router, toast])
+
+  const handleDownloadDocument = useCallback(async (filename: string) => {
+    const token = localStorage.getItem('token')
+    if (!token) { router.push('/login'); return }
+    try {
+      const response = await fetch(`${getApiEndpoint()}/api/docs/download/${encodeURIComponent(filename)}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      if (!response.ok) {
+        const errData = await response.json().catch(() => ({}))
+        throw new Error(errData.error || (language === 'tr' ? 'Belge indirilemedi.' : 'Failed to download document.'))
+      }
+      const blob = await response.blob()
+      const url = window.URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = filename
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      window.URL.revokeObjectURL(url)
+    } catch (err: any) {
+      toast({
+        title: language === 'tr' ? 'İndirme Hatası' : 'Download Error',
+        description: err?.message || 'Error',
+        variant: 'destructive',
+      })
+    }
+  }, [language, router, toast])
+
+  const handleDeleteDocument = useCallback(async (filename: string) => {
+    const token = localStorage.getItem('token')
+    if (!token) return
+    try {
+      const response = await fetch(`${getApiEndpoint()}/api/docs/${encodeURIComponent(filename)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      if (!response.ok) {
+        const errData = await response.json().catch(() => ({}))
+        throw new Error(errData.error || (language === 'tr' ? 'Belge silinemedi.' : 'Failed to delete document.'))
+      }
+      if (activeDocument === filename) setActiveDocument(null)
+      loadDocuments()
+      toast({
+        title: language === 'tr' ? 'Belge Silindi' : 'Document Deleted',
+        description: filename,
+      })
+    } catch (err: any) {
+      toast({
+        title: language === 'tr' ? 'Silme Hatası' : 'Delete Error',
+        description: err?.message || 'Error',
+        variant: 'destructive',
+      })
+    }
+  }, [activeDocument, language, loadDocuments, toast])
+
   useEffect(() => {
     setIsMounted(true)
     const token = localStorage.getItem('token')
@@ -90,6 +234,7 @@ export function Dashboard() {
     } else {
       setIsAuthenticated(true)
       loadHistory()
+      loadDocuments()
       
       // Eski oturumlardan kalıcı localStorage'da kalmış olabilecek hayalet DB bilgisini temizle
       localStorage.removeItem('aidb_active_db');
@@ -117,13 +262,454 @@ export function Dashboard() {
     }
   }, [router, loadHistory])
 
+  const persistHeldQueries = useCallback((next: HeldQueryItem[]) => {
+    setHeldQueries(next);
+    try {
+      localStorage.setItem('aidb_held_queries', JSON.stringify(next));
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem('aidb_held_queries');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) setHeldQueries(parsed);
+      }
+    } catch {}
+  }, []);
+
+  const handleRunDryRunOnSql = async (
+    sqlToPreview: string,
+    overrideDb?: { dbId?: number | null; connectionUrl?: string; dbType?: string; heldItemId?: string }
+  ) => {
+    const token = localStorage.getItem('token');
+    if (!token) { router.push('/login'); return; }
+    closeActiveEventSource();
+    setIsDryRunBusy(true);
+    setDryRunError(null);
+    if (overrideDb?.heldItemId) {
+      setActiveHeldItemId(overrideDb.heldItemId);
+    }
+    try {
+      const response = await fetch(`${getApiEndpoint()}/api/dml/dry-run`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          sql: sqlToPreview,
+          dbId: overrideDb?.dbId !== undefined ? overrideDb.dbId : (activeDatabase?.id ?? null),
+          connectionUrl: overrideDb?.connectionUrl || activeDatabase?.connectionUrl || sessionStorage.getItem('aidb_active_db_url') || undefined,
+          targetDbType: overrideDb?.dbType || activeDatabase?.dbType || sessionStorage.getItem('aidb_active_db_type') || undefined,
+          previewLimit: 50,
+          language,
+        }),
+      });
+      const rawText = await response.text();
+      let data: any = {};
+      try { data = rawText ? JSON.parse(rawText) : {}; } catch { data = { error: rawText }; }
+      if (!response.ok) {
+        const msg = response.status === 404
+          ? (language === 'tr' ? 'Backend /api/dml/dry-run bulunamadı. Lütfen Java Orchestrator servisini yeniden başlatın.' : 'Backend /api/dml/dry-run not found. Please restart Java Orchestrator.')
+          : (data.error || `Dry-Run başarısız (${response.status})`);
+        throw new Error(msg);
+      }
+      setPendingApproval(null);
+      setDryRunError(null);
+      setPendingDryRun(data as DmlDryRunResult);
+    } catch (err: any) {
+      const errMsg = err?.message || (language === 'tr' ? 'Önizleme hazırlanırken hata oluştu.' : 'Failed to prepare preview.');
+      setDryRunError(errMsg);
+      toast({
+        title: language === 'tr' ? 'Önizleme Başarısız' : 'Preview Failed',
+        description: errMsg,
+        variant: 'destructive',
+      });
+    } finally {
+      setIsDryRunBusy(false);
+    }
+  };
+
+  const handleConfirmDryRun = async (dryRunToken: string) => {
+    const token = localStorage.getItem('token');
+    if (!token || !pendingDryRun) return;
+    setIsDryRunBusy(true);
+    const snapshot = pendingDryRun;
+    try {
+      const response = await fetch(`${getApiEndpoint()}/api/dml/confirm/${encodeURIComponent(dryRunToken)}`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${token}` },
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || `Onay başarısız (${response.status})`);
+      }
+      setPendingDryRun(null);
+      if (activeHeldItemId) {
+        persistHeldQueries(heldQueries.filter((h) => h.id !== activeHeldItemId));
+        setActiveHeldItemId(null);
+      }
+      const opUpper = (data.operationType || snapshot.operationType || '').toUpperCase();
+      const isDeleteOp = opUpper === 'DELETE';
+      const isInsertOp = opUpper === 'INSERT';
+      const isBatchOp = opUpper === 'BATCH';
+      const affected = data.affectedRowCount ?? 0;
+      const friendlyConfirmMsg = language === 'tr'
+        ? (isDeleteOp
+            ? `${affected} satır başarıyla silindi. İsterseniz işlemi aşağıdan geri alabilirsiniz.`
+            : isInsertOp
+              ? `${affected} yeni kayıt başarıyla eklendi.`
+              : isBatchOp
+                ? `Çoklu işlem paketi atomik olarak tamamlandı (${affected} satır etkilendi).`
+                : `${affected} satır başarıyla güncellendi. İsterseniz işlemi aşağıdan geri alabilirsiniz.`)
+        : (isDeleteOp
+            ? `${affected} row(s) deleted successfully. You can undo this change below.`
+            : isInsertOp
+              ? `${affected} new record(s) inserted successfully.`
+              : isBatchOp
+                ? `Multi-operation batch applied atomically (${affected} row(s) affected).`
+                : `${affected} row(s) updated successfully. You can undo this change below.`);
+      const confirmedMsg: ChatMessage = {
+        id: 'dml-confirmed-' + Date.now(),
+        role: 'assistant',
+        content: friendlyConfirmMsg,
+        sql: snapshot.originalSql,
+        rowCount: affected,
+        timestamp: new Date(),
+        isLoading: false,
+        dmlAuditId: data.auditId,
+        dmlOperationType: data.operationType || snapshot.operationType,
+        dmlTableName: data.tableName || snapshot.tableName,
+        dmlUndone: false,
+      };
+      setMessages(prev => [...prev.filter(m => !m.isAwaitingApproval), confirmedMsg]);
+      toast({
+        title: language === 'tr' ? 'İşlem Tamamlandı' : 'Operation Completed',
+        description: friendlyConfirmMsg,
+      });
+      loadHistory();
+    } catch (err: any) {
+      toast({
+        title: language === 'tr' ? 'Onay Hatası' : 'Confirmation Error',
+        description: err?.message || 'İşlem onaylanamadı.',
+        variant: 'destructive',
+      });
+    } finally {
+      setIsDryRunBusy(false);
+    }
+  };
+
+  const handleCancelDryRun = () => {
+    setPendingDryRun(null);
+    setDryRunError(null);
+    const cancelMsg = language === 'tr'
+      ? 'İşlem kullanıcı tarafından iptal edildi. Veritabanında herhangi bir değişiklik yapılmadı.'
+      : 'Operation cancelled by user. No changes were made to the database.';
+    setMessages(prev => [
+      ...prev.filter(m => !m.isAwaitingApproval),
+      {
+        id: 'dml-cancelled-' + Date.now(),
+        role: 'assistant',
+        content: cancelMsg,
+        timestamp: new Date(),
+        isLoading: false,
+      },
+    ]);
+      toast({
+        title: language === 'tr' ? 'İşlem İptal Edildi' : 'Operation Cancelled',
+        description: cancelMsg,
+      });
+  };
+
+  const handleUpdateHeldSql = (id: string, sql: string) => {
+    persistHeldQueries(heldQueries.map((item) => (item.id === id ? { ...item, sql } : item)));
+  };
+
+  const handleRemoveHeldQuery = (id: string) => {
+    persistHeldQueries(heldQueries.filter((item) => item.id !== id));
+    toast({
+      title: t.heldQueries.removedTitle,
+      description: language === 'tr' ? 'Bekletilen sorgu listeden kaldırıldı.' : 'Held query removed from list.',
+    });
+  };
+
+  const handleClearAllHeldQueries = () => {
+    persistHeldQueries([]);
+    toast({
+      title: t.heldQueries.removedTitle,
+      description: language === 'tr' ? 'Tüm bekletilen sorgular temizlendi.' : 'All held queries cleared.',
+    });
+  };
+
+  const handlePreviewHeldQuery = async (item: HeldQueryItem) => {
+    setIsHeldDrawerOpen(false);
+    await handleRunDryRunOnSql(item.sql, {
+      dbId: item.dbId ?? null,
+      connectionUrl: item.connectionUrl,
+      dbType: item.dbType,
+      heldItemId: item.id,
+    });
+  };
+
+  const handleExecuteHeldQuery = async (item: HeldQueryItem) => {
+    const token = localStorage.getItem('token');
+    if (!token) { router.push('/login'); return; }
+    setBusyHeldItemId(item.id);
+    try {
+      const isDmlDryRunSupported = /^\s*(INSERT\s+INTO\b|UPDATE\s+\S+\s+SET\b|DELETE\s+FROM\b)/i.test(item.sql || '');
+      if (isDmlDryRunSupported) {
+        // 1) Durumsuz Dry-Run token uret (eski SSE oturumundan bagimsiz her zaman calisir)
+        const dryRes = await fetch(`${getApiEndpoint()}/api/dml/dry-run`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            sql: item.sql,
+            dbId: item.dbId ?? activeDatabase?.id ?? null,
+            connectionUrl: item.connectionUrl || activeDatabase?.connectionUrl || sessionStorage.getItem('aidb_active_db_url') || undefined,
+            targetDbType: item.dbType || activeDatabase?.dbType || sessionStorage.getItem('aidb_active_db_type') || undefined,
+            previewLimit: 50,
+            language,
+          }),
+        });
+        const dryData = await dryRes.json().catch(() => ({}));
+        if (!dryRes.ok || !dryData.dryRunToken) {
+          throw new Error(dryData.error || `Dry-Run başarısız (${dryRes.status})`);
+        }
+        // 2) Atomik onay + 1-Click Undo kaydi
+        const confRes = await fetch(`${getApiEndpoint()}/api/dml/confirm/${encodeURIComponent(dryData.dryRunToken)}`, {
+          method: 'POST',
+          headers: { 'Authorization': `Bearer ${token}` },
+        });
+        const confData = await confRes.json().catch(() => ({}));
+        if (!confRes.ok) {
+          throw new Error(confData.error || `Onay başarısız (${confRes.status})`);
+        }
+
+        const affected = confData.affectedRowCount ?? 0;
+        const isDeleteOp = (confData.operationType || dryData.operationType || '').toUpperCase() === 'DELETE';
+        const okMsg = language === 'tr'
+          ? (isDeleteOp
+              ? `Bekletilen işlem uygulandı: ${affected} satır silindi. İsterseniz aşağıdan geri alabilirsiniz.`
+              : `Bekletilen işlem uygulandı: ${affected} satır güncellendi. İsterseniz aşağıdan geri alabilirsiniz.`)
+          : (isDeleteOp
+              ? `Held operation applied: ${affected} row(s) deleted. You can undo below.`
+              : `Held operation applied: ${affected} row(s) updated. You can undo below.`);
+
+        setMessages(prev => [
+          ...prev,
+          {
+            id: 'held-exec-' + Date.now(),
+            role: 'assistant',
+            content: okMsg,
+            sql: item.sql,
+            rowCount: affected,
+            timestamp: new Date(),
+            isLoading: false,
+            dmlAuditId: confData.auditId,
+            dmlOperationType: confData.operationType || dryData.operationType,
+            dmlTableName: confData.tableName || dryData.tableName,
+            dmlUndone: false,
+          },
+        ]);
+        persistHeldQueries(heldQueries.filter((h) => h.id !== item.id));
+        setIsHeldDrawerOpen(false);
+        toast({
+          title: language === 'tr' ? 'İşlem Tamamlandı' : 'Operation Completed',
+          description: okMsg,
+        });
+        loadHistory();
+      } else {
+        // INSERT / DDL icin once aktif requestId ile dene; suresi dolduysa canli akistan tekrar gonder
+        const res = await fetch(`${getApiEndpoint()}/api/v1/query/confirm`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${token}`,
+          },
+          body: JSON.stringify({ requestId: item.requestId, editedSql: item.sql }),
+        });
+        if (res.ok) {
+          persistHeldQueries(heldQueries.filter((h) => h.id !== item.id));
+          setIsHeldDrawerOpen(false);
+          toast({
+            title: language === 'tr' ? 'İşlem Onaylandı' : 'Operation Approved',
+            description: language === 'tr' ? 'Bekletilen sorgu yürütülüyor.' : 'Held query is executing.',
+          });
+          loadHistory();
+        } else {
+          persistHeldQueries(heldQueries.filter((h) => h.id !== item.id));
+          setIsHeldDrawerOpen(false);
+          await handleSubmit(item.sql);
+        }
+      }
+    } catch (err: any) {
+      toast({
+        title: t.heldQueries.execErrorTitle,
+        description: err?.message || (language === 'tr' ? 'Bekletilen sorgu çalıştırılamadı.' : 'Failed to run held query.'),
+        variant: 'destructive',
+      });
+    } finally {
+      setBusyHeldItemId(null);
+    }
+  };
+
+  const handleConfirmDocImport = async (editedOperations: DocumentImportOperation[]) => {
+    const token = localStorage.getItem('token');
+    if (!token || !pendingDocImport) return;
+    setIsDryRunBusy(true);
+    const planSnapshot = pendingDocImport;
+    try {
+      const response = await fetch(`${getApiEndpoint()}/api/dml/document-import/confirm`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          dbId: activeDatabase?.id ?? null,
+          connectionUrl: activeDatabase?.connectionUrl || sessionStorage.getItem('aidb_active_db_url') || undefined,
+          targetDbType: activeDatabase?.dbType || sessionStorage.getItem('aidb_active_db_type') || undefined,
+          filename: planSnapshot.filename,
+          operations: editedOperations,
+          language,
+        }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(data.error || `${t.documentImport.importFailedStatus} (${response.status})`);
+      }
+      setPendingDocImport(null);
+      const okMsg = data.message || (language === 'tr'
+        ? `${data.affectedRowCount ?? 0} kayıt belgeden veritabanına başarıyla aktarıldı.`
+        : `${data.affectedRowCount ?? 0} record(s) imported successfully from document.`);
+      setMessages(prev => [
+        ...prev.filter(m => !m.isAwaitingApproval),
+        {
+          id: 'doc-import-ok-' + Date.now(),
+          role: 'assistant',
+          content: okMsg,
+          sql: data.executedSql || (planSnapshot.previewSqls || []).join(';\n'),
+          rowCount: data.affectedRowCount ?? 0,
+          timestamp: new Date(),
+          isLoading: false,
+          dmlAuditId: data.auditId,
+          dmlOperationType: 'DOCUMENT_IMPORT',
+          dmlTableName: data.tableName || 'DOCUMENT_IMPORT',
+          dmlUndone: false,
+        },
+      ]);
+      toast({
+        title: t.documentImport.importCompleted,
+        description: okMsg,
+      });
+      loadHistory();
+    } catch (err: any) {
+      toast({
+        title: t.documentImport.importError,
+        description: err?.message || t.documentImport.importFailedDefault,
+        variant: 'destructive',
+      });
+    } finally {
+      setIsDryRunBusy(false);
+    }
+  };
+
+  const handleCancelDocImport = () => {
+    setPendingDocImport(null);
+    const cancelMsg = t.documentImport.importCancelled;
+    setMessages(prev => [
+      ...prev.filter(m => !m.isAwaitingApproval),
+      {
+        id: 'doc-import-cancel-' + Date.now(),
+        role: 'assistant',
+        content: cancelMsg,
+        timestamp: new Date(),
+        isLoading: false,
+      },
+    ]);
+    toast({
+      title: language === 'tr' ? 'Aktarım İptal Edildi' : 'Import Cancelled',
+      description: cancelMsg,
+    });
+  };
+
+  const handleUndoDml = async (auditId: number, messageId: string) => {
+    const token = localStorage.getItem('token');
+    if (!token) { router.push('/login'); return; }
+    setUndoingAuditId(auditId);
+    try {
+      const response = await fetch(`${getApiEndpoint()}/api/dml/undo/${auditId}`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${token}` },
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || `Undo başarısız (${response.status})`);
+      }
+      setMessages(prev => [
+        ...prev.map(m => (m.id === messageId ? { ...m, dmlUndone: true } : m)),
+        {
+          id: 'dml-undo-' + Date.now(),
+          role: 'assistant',
+          content: data.message || (language === 'tr' ? 'Değişiklikler geri alındı.' : 'Changes reverted successfully.'),
+          timestamp: new Date(),
+          isLoading: false,
+        },
+      ]);
+      toast({
+        title: language === 'tr' ? 'İşlem Geri Alındı' : 'Changes Reverted',
+        description: data.message,
+      });
+    } catch (err: any) {
+      toast({
+        title: language === 'tr' ? 'Geri Alma Hatası' : 'Undo Error',
+        description: err?.message || 'Değişiklik geri alınamadı.',
+        variant: 'destructive',
+      });
+    } finally {
+      setUndoingAuditId(null);
+    }
+  };
+
   const handleConfirmAction = async (action: 'confirm' | 'reject' | 'hold') => {
     if (!pendingApproval) return;
 
     if (action === 'hold') {
+      closeActiveEventSource();
+      const lastUserPrompt = [...messages].reverse().find((m) => m.role === 'user')?.content || '';
+      const newHeld: HeldQueryItem = {
+        id: 'held-' + Date.now(),
+        requestId: pendingApproval.id,
+        sql: pendingApproval.sql,
+        prompt: lastUserPrompt,
+        dbId: activeDatabase?.id ?? null,
+        dbName: activeDatabase?.dbName || undefined,
+        dbType: activeDatabase?.dbType || sessionStorage.getItem('aidb_active_db_type') || undefined,
+        connectionUrl: activeDatabase?.connectionUrl || sessionStorage.getItem('aidb_active_db_url') || undefined,
+        createdAt: new Date().toISOString(),
+      };
+      persistHeldQueries([newHeld, ...heldQueries]);
+      const holdMsg = t.heldQueries.savedMsg;
+      setPendingApproval(null);
+      setDryRunError(null);
+      setMessages(prev => [
+        ...prev.filter(m => !m.isAwaitingApproval),
+        {
+          id: 'hold-' + Date.now(),
+          role: 'assistant',
+          content: holdMsg,
+          timestamp: new Date(),
+          isLoading: false,
+        }
+      ]);
       toast({
-        title: "İşlem Bekletiliyor",
-        description: "Bu işlemi daha sonra 'Veri & Değişim Analizi' sekmesinden veya Geçmiş menüsünden onaylayabilirsiniz.",
+        title: t.heldQueries.savedTitle,
+        description: holdMsg,
       });
       return;
     }
@@ -160,6 +746,22 @@ export function Dashboard() {
         className: "bg-emerald-500 border-emerald-600 text-white",
       });
 
+      if (action === 'reject') {
+        closeActiveEventSource();
+        const rejectMsg = language === 'tr'
+          ? 'İşlem kullanıcı tarafından iptal edildi. Veritabanında herhangi bir değişiklik yapılmadı.'
+          : 'Operation cancelled by user. No changes were made to the database.';
+        setMessages(prev => [
+          ...prev.filter(m => !m.isAwaitingApproval),
+          {
+            id: 'reject-' + Date.now(),
+            role: 'assistant',
+            content: rejectMsg,
+            timestamp: new Date(),
+            isLoading: false,
+          },
+        ]);
+      }
       setPendingApproval(null);
     } catch (error) {
       console.error('İşlem hatası:', error);
@@ -246,6 +848,7 @@ export function Dashboard() {
         return;
     }
 
+    closeActiveEventSource();
     const requestId = crypto.randomUUID();
     activeRequestIdRef.current = requestId;
     const startTime = performance.now();
@@ -264,14 +867,42 @@ export function Dashboard() {
       const resultData = JSON.parse(event.data);
       const endTime = performance.now();
       
+      if (resultData.status === "DOCUMENT_IMPORT_PREVIEW") {
+        const plan = (Array.isArray(resultData.resultData) && resultData.resultData[0])
+          ? (resultData.resultData[0] as DocumentImportPlan)
+          : null;
+        setMessages(prev => [
+          ...prev.filter(m => m.id !== loadingId),
+          {
+            id: crypto.randomUUID(),
+            role: 'assistant',
+            content: resultData.answer || (language === 'tr'
+              ? 'Belge okundu ve veritabanı şemasıyla eşleştirildi. Aşağıdaki alanları kontrol edip onaylayabilirsiniz.'
+              : 'Document extracted and mapped to schema. Review and edit fields below before confirming.'),
+            timestamp: new Date(),
+            isLoading: false,
+            isAwaitingApproval: true,
+          }
+        ]);
+        if (plan) {
+          setPendingDocImport(plan);
+        }
+        closeActiveEventSource();
+        setIsLoading(false);
+        return;
+      }
+
       if (resultData.status === "AWAITING_APPROVAL") {
+        const totalMs = Math.round(endTime - startTime);
+        const dbMs = typeof resultData.executionTime === 'number' ? resultData.executionTime : undefined;
         const previewMessage: ChatMessage = {
           id: crypto.randomUUID(),
           role: 'assistant',
           content: resultData.answer || "Simülasyon hazır.",
           sql: resultData.generatedSql,
           data: resultData.resultData || [],
-          executionTime: resultData.executionTime || Math.round(endTime - startTime),
+          executionTime: dbMs,
+          totalTime: totalMs,
           rowCount: resultData.resultData?.length || 0,
           timestamp: new Date(),
           isLoading: false,
@@ -292,13 +923,16 @@ export function Dashboard() {
       }
 
       if (resultData.type === "EXECUTE_CONFIRMED") {
+        const totalMs = Math.round(endTime - startTime);
+        const dbMs = typeof resultData.executionTime === 'number' ? resultData.executionTime : undefined;
         const successBubble: ChatMessage = {
           id: crypto.randomUUID(),
           role: 'assistant',
           content: resultData.answer || "İşlem başarıyla tamamlandı.",
           sql: resultData.generatedSql,
           data: resultData.resultData || [],
-          executionTime: resultData.executionTime || Math.round(endTime - startTime),
+          executionTime: dbMs,
+          totalTime: totalMs,
           rowCount: resultData.resultData?.length || 0,
           timestamp: new Date(),
           isLoading: false
@@ -312,6 +946,10 @@ export function Dashboard() {
         return;
       }
 
+      const totalMs = Math.round(endTime - startTime);
+      const dbMs = typeof resultData.executionTime === 'number' ? resultData.executionTime : undefined;
+      const isCacheHit = Boolean(resultData.cache_hit || resultData.cacheHit);
+
       const assistantMessage: ChatMessage = {
         id: crypto.randomUUID(),
         role: 'assistant',
@@ -320,7 +958,10 @@ export function Dashboard() {
         data: resultData.resultData || [],
         chart: resultData.chart,
         showChart: false,
-        executionTime: resultData.executionTime || Math.round(endTime - startTime),
+        executionTime: dbMs,
+        totalTime: totalMs,
+        cacheHit: isCacheHit,
+        generatedFiles: Array.isArray(resultData.generatedFiles) ? resultData.generatedFiles : undefined,
         rowCount: resultData.resultData?.length || 0,
         timestamp: new Date(),
         isLoading: false
@@ -337,7 +978,7 @@ export function Dashboard() {
 
       setAnalytics(prev => ({
         totalRowsScanned: prev.totalRowsScanned + (resultData.resultData?.length || 0),
-        totalQueryTime: prev.totalQueryTime + (resultData.executionTime || Math.round(endTime - startTime)),
+        totalQueryTime: prev.totalQueryTime + totalMs,
         queryCount: prev.queryCount + 1
       }));
       
@@ -347,8 +988,14 @@ export function Dashboard() {
     });
 
     eventSource.onerror = () => {
+      const isCurrentActiveRequest = activeRequestIdRef.current === requestId;
       eventSource.close();
-      eventSourceRef.current = null;
+      if (eventSourceRef.current === eventSource) {
+        eventSourceRef.current = null;
+      }
+      if (!isCurrentActiveRequest) {
+        return;
+      }
       activeRequestIdRef.current = null;
       setIsLoading(false);
       setMessages(prev => [
@@ -358,6 +1005,11 @@ export function Dashboard() {
     };
 
     // ✨ ASIL KRİTİK İSTEK KISMI ✨
+    const effectivePrompt =
+      activeDocument && !message.startsWith('[SYSTEM_')
+        ? `[Aktif Yüklenen Belge: ${activeDocument}]\n${message}`
+        : message;
+
     try {
       const response = await fetch(`${getApiEndpoint()}/api/v1/query`, {
         method: 'POST',
@@ -367,16 +1019,18 @@ export function Dashboard() {
         },
         body: JSON.stringify({
           requestId: requestId,
-          rawPrompt: message,
+          rawPrompt: effectivePrompt,
           needsRefinement: mode === 'smart',
           language: language,
           targetDbName: currentDbName,
-          dbId: currentDbId
+          dbId: currentDbId,
+          connectionUrl: activeDatabase?.connectionUrl || undefined,
+          targetDbType: activeDatabase?.dbType || undefined,
         }),
       });
 
-      // Yetki hatası kontrolü (403 Forbidden)
-      if (response.status === 403) {
+      // Yetki veya güvenlik hatası kontrolü (400 / 403)
+      if (response.status === 403 || response.status === 400) {
         const errJson = await response.json();
         eventSource.close();
         activeRequestIdRef.current = null;
@@ -386,6 +1040,30 @@ export function Dashboard() {
             { id: "auth-err-" + Date.now(), role: 'assistant', content: `❌ ${errJson.error || "Bu veritabanına erişim yetkiniz yok!"}`, timestamp: new Date() }
         ]);
         return;
+      }
+
+      if (response.ok) {
+        const respJson = await response.json();
+        if (respJson.status === 'DRY_RUN_READY' && respJson.dryRunToken) {
+          eventSource.close();
+          eventSourceRef.current = null;
+          activeRequestIdRef.current = null;
+          setIsLoading(false);
+          setMessages(prev => [
+            ...prev.filter(m => m.id !== loadingId),
+            {
+              id: 'dryrun-info-' + Date.now(),
+              role: 'assistant',
+              content: language === 'tr'
+                ? `${respJson.tableName} tablosunda ${respJson.affectedRowCount} satır etkilenecek. Aşağıdaki önizlemeyi inceleyip onaylayabilirsiniz.`
+                : `${respJson.affectedRowCount} row(s) in ${respJson.tableName} will be affected. Review the preview below to confirm.`,
+              timestamp: new Date(),
+              isLoading: false,
+            }
+          ]);
+          setPendingDryRun(respJson as DmlDryRunResult);
+          return;
+        }
       }
     } catch (error) {
       eventSource.close();
@@ -487,7 +1165,35 @@ export function Dashboard() {
         onLogoClick={handleLogoClick}
       />
 
-      <div className="flex-1 flex flex-col min-w-0 overflow-hidden relative">
+      <div
+        className="flex-1 flex flex-col min-w-0 overflow-hidden relative"
+        onDragOver={(e) => {
+          e.preventDefault()
+          if (!isDraggingFile) setIsDraggingFile(true)
+        }}
+        onDragLeave={(e) => {
+          if (e.currentTarget === e.target) setIsDraggingFile(false)
+        }}
+        onDrop={(e) => {
+          e.preventDefault()
+          setIsDraggingFile(false)
+          const droppedFile = e.dataTransfer.files?.[0]
+          if (droppedFile) handleUploadDocument(droppedFile)
+        }}
+      >
+        {isDraggingFile && (
+          <div className="absolute inset-0 z-40 bg-background/85 backdrop-blur-sm border-2 border-dashed border-primary m-3 rounded-2xl flex flex-col items-center justify-center gap-3 pointer-events-none">
+            <div className="w-14 h-14 rounded-2xl bg-primary/15 border border-primary/30 flex items-center justify-center text-primary">
+              <Upload className="w-7 h-7" />
+            </div>
+            <p className="text-base font-bold text-foreground">
+              {language === 'tr' ? 'Belgeyi buraya bırakın' : 'Drop document here'}
+            </p>
+            <p className="text-xs text-muted-foreground">
+              .pdf, .png, .jpg, .jpeg, .csv, .txt, .json, .xml, .md, .log
+            </p>
+          </div>
+        )}
         <div className="flex-1 overflow-y-auto custom-scrollbar bg-dot-pattern">
             <div className="max-w-4xl mx-auto p-6 space-y-6">
               {messages.length === 0 && !isLoading ? (
@@ -540,8 +1246,29 @@ export function Dashboard() {
                       ))
                     }}
                     onRestoreAction={handleSubmit}
+                    onUndoDml={handleUndoDml}
+                    undoingAuditId={undoingAuditId}
+                    onDownloadDocument={handleDownloadDocument}
                   />
                 ))
+              )}
+
+              {pendingDryRun && (
+                <DmlDryRunCard
+                  dryRun={pendingDryRun}
+                  isConfirming={isDryRunBusy}
+                  onConfirm={handleConfirmDryRun}
+                  onCancel={handleCancelDryRun}
+                />
+              )}
+
+              {pendingDocImport && (
+                <DocumentImportCard
+                  plan={pendingDocImport}
+                  isConfirming={isDryRunBusy}
+                  onConfirm={handleConfirmDocImport}
+                  onCancel={handleCancelDocImport}
+                />
               )}
 
 
@@ -560,6 +1287,17 @@ export function Dashboard() {
                         <button onClick={() => handleConfirmAction('hold')} className="px-6 py-2.5 rounded-xl bg-indigo-500/20 text-indigo-400 font-black uppercase tracking-widest text-[10px] hover:bg-indigo-500/30 transition-all active:scale-95 border border-indigo-500/30">
                           {language === 'tr' ? 'Beklet' : 'Hold'}
                         </button>
+                        {/^\s*(INSERT\s+INTO\b|UPDATE\s+\S+\s+SET\b|DELETE\s+FROM\b)/i.test(pendingApproval.sql || '') && (
+                          <button
+                            disabled={isDryRunBusy}
+                            onClick={() => handleRunDryRunOnSql(pendingApproval.sql)}
+                            className="px-5 py-2.5 rounded-xl bg-amber-500/20 text-amber-500 font-black uppercase tracking-widest text-[10px] hover:bg-amber-500/30 transition-all active:scale-95 border border-amber-500/30 disabled:opacity-50"
+                          >
+                            {isDryRunBusy
+                              ? (language === 'tr' ? 'Önizleniyor...' : 'Previewing...')
+                              : (language === 'tr' ? 'Önizle' : 'Preview')}
+                          </button>
+                        )}
                         <button onClick={() => handleConfirmAction('confirm')} className="px-6 py-2.5 rounded-xl bg-destructive text-destructive-foreground font-black uppercase tracking-widest text-[10px] hover:bg-destructive/90 transition-all shadow-lg shadow-destructive/20 active:scale-95">
                           {language === 'tr' ? 'Onayla ve Uygula' : 'Approve & Apply'}
                         </button>
@@ -573,6 +1311,11 @@ export function Dashboard() {
                       onChange={(e) => setPendingApproval({...pendingApproval, sql: e.target.value})}
                       spellCheck={false}
                     />
+                    {dryRunError && (
+                      <div className="rounded-xl bg-destructive/10 border border-destructive/30 px-4 py-2.5 text-xs text-destructive font-medium">
+                        {dryRunError}
+                      </div>
+                    )}
                   </div>
                 </div>
               )}
@@ -589,17 +1332,78 @@ export function Dashboard() {
           onModeChange={setMode} 
           initialValue={selectedQuery}
           activeDbName={activeDatabase?.dbName || ""}
+          activeDocument={activeDocument}
+          isUploadingDocument={isUploadingDoc}
+          onUploadDocument={handleUploadDocument}
+          onClearDocument={() => setActiveDocument(null)}
           topSlot={
-            <ConnectionSwitcher
-              apiEndpoint={getApiEndpoint()}
-              activeDatabase={activeDatabase}
-              onSwitchSuccess={handleDatabaseConnect}
-              refreshTrigger={profileRefreshKey}
-              openDirection="up"
-            />
+            <div className="flex items-center gap-2 flex-wrap">
+              <ConnectionSwitcher
+                apiEndpoint={getApiEndpoint()}
+                activeDatabase={activeDatabase}
+                onSwitchSuccess={handleDatabaseConnect}
+                refreshTrigger={profileRefreshKey}
+                openDirection="up"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  loadDocuments()
+                  setIsDocsDrawerOpen(true)
+                }}
+                className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border border-border bg-secondary/50 hover:bg-secondary text-xs font-bold text-foreground transition-all cursor-pointer shadow-sm"
+              >
+                <FolderOpen className="w-3.5 h-3.5 text-primary" />
+                <span>{language === 'tr' ? 'Belgelerim' : 'My Documents'}</span>
+                {documents.length > 0 && (
+                  <span className="px-1.5 py-0.5 rounded-full bg-primary/15 text-primary text-[10px] font-bold">
+                    {documents.length}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsHeldDrawerOpen(true)}
+                className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border border-border bg-secondary/50 hover:bg-secondary text-xs font-bold text-foreground transition-all cursor-pointer shadow-sm"
+              >
+                <Clock className="w-3.5 h-3.5 text-indigo-500" />
+                <span>{t.heldQueries.buttonLabel}</span>
+                {heldQueries.length > 0 && (
+                  <span className="px-1.5 py-0.5 rounded-full bg-indigo-500/15 text-indigo-500 text-[10px] font-bold">
+                    {heldQueries.length}
+                  </span>
+                )}
+              </button>
+            </div>
           }
         />
       </div>
+
+      <DocumentsDrawer
+        isOpen={isDocsDrawerOpen}
+        onClose={() => setIsDocsDrawerOpen(false)}
+        documents={documents}
+        activeDocument={activeDocument}
+        isLoading={isLoadingDocs}
+        isUploading={isUploadingDoc}
+        onRefresh={loadDocuments}
+        onUploadFile={handleUploadDocument}
+        onSelectActive={(fname) => setActiveDocument(fname)}
+        onDownload={handleDownloadDocument}
+        onDelete={handleDeleteDocument}
+      />
+
+      <HeldQueriesDrawer
+        isOpen={isHeldDrawerOpen}
+        onClose={() => setIsHeldDrawerOpen(false)}
+        items={heldQueries}
+        busyItemId={busyHeldItemId}
+        onUpdateSql={handleUpdateHeldSql}
+        onPreview={handlePreviewHeldQuery}
+        onExecute={handleExecuteHeldQuery}
+        onRemove={handleRemoveHeldQuery}
+        onClearAll={handleClearAllHeldQueries}
+      />
 
       <AnalyticsPanel 
         isOpen={isAnalyticsOpen} 
