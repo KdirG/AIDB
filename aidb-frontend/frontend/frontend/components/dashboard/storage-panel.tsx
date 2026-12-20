@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect, useCallback } from 'react'
 import { X, HardDrive, Database, Settings2, Shield, RefreshCw, AlertTriangle, Scissors, Zap, ChevronRight, Table2 } from 'lucide-react'
-import { useToast } from '@/components/ui/use-toast'
+import { useToast } from '@/hooks/use-toast'
 import { useI18n } from "@/lib/i18n-context"
 import { DbBrandIcon } from './db-icons'
 
