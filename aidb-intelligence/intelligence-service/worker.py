@@ -43,6 +43,16 @@ def generate_chart_logic(df, query):
 from agents.translator import TranslatorAgent
 from agents.vanna_agent import vn as vanna 
 from agents.refiner import RefinerAgent
+from agents.semantic_cache import SemanticCacheManager
+from agents.mcp_orchestrator import McpToolOrchestrator
+from agents.temporal_manager import (
+    ensure_temporal_versioning,
+    build_archive_sql,
+    build_row_history_sql,
+    build_restore_sql,
+    extract_table_name_from_sql,
+    is_missing_history_error,
+)
 
 # --- AYARLAR ---
 r = redis.Redis(
@@ -89,6 +99,14 @@ def _listen_cancellations():
 
 translator = TranslatorAgent()
 refiner = RefinerAgent()
+semantic_cache = SemanticCacheManager(
+    vanna.chroma_client,
+    embedding_function=getattr(vanna, "embedding_function", None),
+)
+mcp_orchestrator = McpToolOrchestrator(
+    vanna.chroma_client,
+    embedding_function=getattr(vanna, "embedding_function", None),
+)
 
 ANSWERS_POOL = [
     "İstediğiniz verileri analiz ettim, sonuçlar aşağıda listelenmiştir.",
@@ -440,9 +458,9 @@ def build_conn_str(data):
     if "mssql" in db_type:
         database = database_name or "master"
         driver = quote_plus("ODBC Driver 17 for SQL Server")
-        suffix = f"&driver={driver}&TrustServerCertificate=yes"
+        suffix = f"driver={driver}&TrustServerCertificate=yes"
         if not user.strip():
-            return f"mssql+pyodbc://{server}/{database}?trusted_connection=yes{suffix}"
+            return f"mssql+pyodbc://{server}/{database}?trusted_connection=yes&{suffix}"
         return f"mssql+pyodbc://{user}:{quote_plus(pwd)}@{server}/{database}?{suffix}"
 
     if "postgres" in db_type:
@@ -491,13 +509,27 @@ def get_or_create_engine(conn_str: str):
         conn_lower = conn_str.lower()
         is_oracle = conn_lower.startswith("oracle")
         is_firebird = conn_lower.startswith("firebird")
+        is_mssql = conn_lower.startswith("mssql")
         if is_oracle or is_firebird:
             eng = create_engine(conn_str)
+        elif is_mssql:
+            eng = create_engine(conn_str, isolation_level="AUTOCOMMIT", connect_args={"timeout": 10})
         else:
             eng = create_engine(conn_str, isolation_level="AUTOCOMMIT")
         ping_sql = "SELECT 1 FROM DUAL" if is_oracle else ("SELECT 1 FROM RDB$DATABASE" if is_firebird else "SELECT 1")
-        with eng.connect() as conn:
-            conn.execute(text(ping_sql))
+        try:
+            with eng.connect() as conn:
+                conn.execute(text(ping_sql))
+        except Exception as first_err:
+            # Kayıtlı MSSQL profillerinde localhost:1433 TCP kapalıysa Shared Memory / Named Pipes (portsız localhost) dene
+            if is_mssql and "localhost:1433" in conn_str.lower():
+                fallback_str = re.sub(r"localhost:1433", "localhost", conn_str, flags=re.IGNORECASE)
+                print(f"[Worker] localhost:1433 bağlanamadı, portsız localhost ile tekrar deneniyor...")
+                eng = create_engine(fallback_str, isolation_level="AUTOCOMMIT", connect_args={"timeout": 10})
+                with eng.connect() as conn:
+                    conn.execute(text(ping_sql))
+            else:
+                raise first_err
         ENGINE_CACHE[conn_str] = eng
         vanna.engine = eng
         vanna.db_url = conn_str
@@ -689,7 +721,99 @@ def _build_oracle_table_catalog(engine):
     return tables_info
 
 
+def _build_mssql_table_catalog(engine):
+    """MSSQL sys.* katalog görünümlerinden tablo, kolon, PK ve FK bilgilerini tek seferde (bulk) çeker."""
+    tables_info = {}
+    with engine.connect() as conn:
+        col_rows = conn.execute(
+            text("""
+                SELECT t.name AS table_name, c.name AS column_name
+                FROM sys.tables t
+                JOIN sys.columns c ON t.object_id = c.object_id
+                WHERE t.is_ms_shipped = 0
+                  AND SCHEMA_NAME(t.schema_id) = COALESCE(SCHEMA_NAME(), 'dbo')
+                ORDER BY t.name, c.column_id
+            """)
+        ).fetchall()
+        if not col_rows:
+            return tables_info
+
+        cols_by_tbl = {}
+        table_names = []
+        for t, c in col_rows:
+            if t not in cols_by_tbl:
+                table_names.append(t)
+                cols_by_tbl[t] = []
+            cols_by_tbl[t].append(c)
+
+        pk_rows = conn.execute(
+            text("""
+                SELECT t.name AS table_name, c.name AS column_name
+                FROM sys.tables t
+                JOIN sys.indexes i ON t.object_id = i.object_id AND i.is_primary_key = 1
+                JOIN sys.index_columns ic ON i.object_id = ic.object_id AND i.index_id = ic.index_id
+                JOIN sys.columns c ON ic.object_id = c.object_id AND ic.column_id = c.column_id
+                WHERE t.is_ms_shipped = 0
+                  AND SCHEMA_NAME(t.schema_id) = COALESCE(SCHEMA_NAME(), 'dbo')
+                ORDER BY t.name, ic.key_ordinal
+            """)
+        ).fetchall()
+        pks_by_tbl = {}
+        for t, c in pk_rows:
+            pks_by_tbl.setdefault(t, []).append(c)
+
+        fk_rows = conn.execute(
+            text("""
+                SELECT
+                    tp.name AS table_name,
+                    cp.name AS column_name,
+                    tr.name AS ref_table_name,
+                    cr.name AS ref_column_name
+                FROM sys.foreign_keys fk
+                JOIN sys.foreign_key_columns fkc ON fk.object_id = fkc.constraint_object_id
+                JOIN sys.tables tp ON fkc.parent_object_id = tp.object_id
+                JOIN sys.columns cp ON fkc.parent_object_id = cp.object_id AND fkc.parent_column_id = cp.column_id
+                JOIN sys.tables tr ON fkc.referenced_object_id = tr.object_id
+                JOIN sys.columns cr ON fkc.referenced_object_id = cr.object_id AND fkc.referenced_column_id = cr.column_id
+                WHERE tp.is_ms_shipped = 0
+                  AND SCHEMA_NAME(tp.schema_id) = COALESCE(SCHEMA_NAME(), 'dbo')
+                ORDER BY tp.name, fk.name, fkc.constraint_column_id
+            """)
+        ).fetchall()
+        fks_by_tbl = {}
+        refs_by_tbl = {}
+        for t, col, rt, rcol in fk_rows:
+            fks_by_tbl.setdefault(t, []).append(f"{col} -> {rt}.{rcol}")
+            refs_by_tbl.setdefault(t, set()).add(rt)
+
+    for table in table_names:
+        cols = cols_by_tbl.get(table, [])
+        pks = pks_by_tbl.get(table, [])
+        fk_strs = fks_by_tbl.get(table, [])
+        ref_tables = refs_by_tbl.get(table, set())
+        pk_part = f" (PK: {', '.join(pks)})" if pks else ""
+        fk_part = f" | FK: [{'; '.join(fk_strs)}]" if fk_strs else ""
+        summary = f"Table [{table}]{pk_part} Columns: {cols}{fk_part}"
+        tables_info[table] = {
+            "columns": cols,
+            "pks": pks,
+            "fks": fk_strs,
+            "ref_tables": ref_tables,
+            "summary": summary,
+        }
+    return tables_info
+
+
 def _build_table_catalog(engine):
+    dialect_name = (getattr(getattr(engine, "dialect", None), "name", "") or "").lower()
+    if "mssql" in dialect_name:
+        try:
+            mssql_catalog = _build_mssql_table_catalog(engine)
+            if mssql_catalog:
+                return mssql_catalog
+        except Exception as e:
+            print(f"[Worker] MSSQL bulk katalog uyarısı, inspector fallback kullanılıyor: {e}")
+
     inspector = inspect(engine)
     table_names = inspector.get_table_names()
     if not table_names and detect_db_dialect(engine) == "oracle":
@@ -974,10 +1098,7 @@ def handle_request(message):
 
         # 1. CONNECT İŞLEMİ
         if request_type == "CONNECT":
-            # Frontend'in SSE bağlantısını kurabilmesi için çok kısa bir süre bekle (Race condition önlemi)
-            time.sleep(1.0)
-            
-            # Test amaçlı bağlandıysek sadece engine oluşmuş mu diye bakıyoruz
+            # Test amaçlı bağlandıysak sadece engine oluşmuş mu diye bakıyoruz
             if not target_engine:
                 final_response["status"] = "ERROR"
                 final_response["errorMessage"] = "Gerçek bağlantı kurulamadı (ODBC/TCP Hatası veya Sunucu Yanıt Vermedi)."
@@ -986,7 +1107,7 @@ def handle_request(message):
                 get_schema_meta(target_engine, db_url=target_url)
                 cache_key = target_url or str(getattr(target_engine, 'url', 'default'))
                 with schema_lock:
-                    cached_tables = (SCHEMA_CACHE.get(cache_key) or {}).get("tables_info") or {}
+                    cached_tables = (SCHEMA_CACHE.get(cache_key) or {}).get("tables") or {}
                 suggestions = generate_schema_suggestions(cached_tables)
                 final_response["status"] = "SUCCESS"
                 final_response["resultData"] = suggestions
@@ -1007,26 +1128,11 @@ def handle_request(message):
                 sql_type = classify_sql(confirmed_sql)
                 dialect = detect_db_dialect(target_engine, raw_payload)
                 table_name = None
-                # ✨ OTOMATİK TEMPORAL TABLE YAPILANDIRMASI (Yalnızca MSSQL) ✨
+                # OTOMATIK TEMPORAL TABLE YAPILANDIRMASI (Tum 5 veritabani: MSSQL, PostgreSQL, MySQL, Oracle, Firebird)
                 if sql_type == "DML":
                     table_name, _ = extract_dml_info(confirmed_sql)
-                    if table_name and dialect == "mssql":
-                        try:
-                            print(f"[Worker-DEBUG] DML Tablo bulundu: {table_name}. Temporal kontrolü için bağlantı açılıyor...")
-                            with target_engine.begin() as conn:
-                                # Tablo temporal mı kontrol et
-                                check_temporal_sql = f"SELECT temporal_type FROM sys.tables WHERE object_id = OBJECT_ID('{table_name}')"
-                                print(f"[Worker-DEBUG] Temporal sorgusu çalıştırılıyor: {check_temporal_sql}")
-                                result = conn.execute(text(check_temporal_sql)).scalar()
-                                print(f"[Worker-DEBUG] Temporal durumu: {result}")
-                                
-                                if result == 0: # 0 = NON_TEMPORAL_TABLE
-                                    print(f"[Worker] Tablo temporal değil. Otomatik dönüştürülüyor: {table_name}")
-                                    conn.execute(text(f"ALTER TABLE [{table_name}] ADD SysStartTime DATETIME2 GENERATED ALWAYS AS ROW START HIDDEN NOT NULL DEFAULT SYSUTCDATETIME(), SysEndTime DATETIME2 GENERATED ALWAYS AS ROW END HIDDEN NOT NULL DEFAULT CONVERT(DATETIME2, '9999-12-31 23:59:59.9999999'), PERIOD FOR SYSTEM_TIME (SysStartTime, SysEndTime);"))
-                                    conn.execute(text(f"ALTER TABLE [{table_name}] SET (SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.[{table_name}_History]));"))
-                                    print(f"[Worker] {table_name} başarıyla temporal yapıldı.")
-                        except Exception as temp_err:
-                            print(f"[Worker] Otomatik Temporal yapılandırma hatası: {temp_err}")
+                    if table_name:
+                        ensure_temporal_versioning(target_engine, table_name, dialect)
                 
                 start_exec = time.time()
                 
@@ -1079,32 +1185,18 @@ def handle_request(message):
                 return
 
             dialect = detect_db_dialect(target_engine, raw_payload)
-            if dialect != "mssql":
-                final_response.update({
-                    "status": "ERROR",
-                    "errorMessage": f"⚠️ Satır bazlı Temporal Geçmiş yalnızca Microsoft SQL Server veritabanlarında desteklenmektedir (Aktif veritabanı: {dialect.upper()})."
-                })
-                r.publish(RESPONSE_CHANNEL, json.dumps(final_response, default=str))
-                return
-            
             row_data = raw_payload.get("rowData", {})
             original_sql = raw_payload.get("originalSql", "")
-            
-            print(f"[Worker] HISTORY_QUERY Alındı. Row: {row_data}, SQL: {original_sql}")
 
-            # Tabloyu bul
-            match = re.search(r'FROM\s+(?:(?:the|a|an)\s+)?\[?([A-Za-z_][\w\u00C0-\u017F]*)\]?', original_sql, re.IGNORECASE)
-            if not match:
-                match_dml = re.search(r'(?:UPDATE|INTO)\s+\[?([\w\u00C0-\u017F]+)\]?', original_sql, re.IGNORECASE)
-                if match_dml:
-                    table_name = match_dml.group(1)
-                else:
-                    final_response.update({"status": "ERROR", "errorMessage": "Orijinal sorgudan tablo adı çıkarılamadı."})
-                    r.publish(RESPONSE_CHANNEL, json.dumps(final_response, default=str))
-                    return
-            else:
-                table_name = match.group(1)
-            
+            print(f"[Worker] HISTORY_QUERY Alındı ({dialect}). Row: {row_data}, SQL: {original_sql}")
+
+            # Tabloyu bul (tum tirnak bicimleri: [], "", ``)
+            table_name = extract_table_name_from_sql(original_sql)
+            if not table_name:
+                final_response.update({"status": "ERROR", "errorMessage": "Orijinal sorgudan tablo adı çıkarılamadı."})
+                r.publish(RESPONSE_CHANNEL, json.dumps(final_response, default=str))
+                return
+
             # PK bul
             inspector = inspect(target_engine)
             pk_col = None
@@ -1113,7 +1205,6 @@ def handle_request(message):
                 pk_info = inspector.get_pk_constraint(table_name)
                 if pk_info and pk_info.get('constrained_columns'):
                     pk_col_real = pk_info['constrained_columns'][0]
-                    # Row data içinde case-insensitive ara
                     for k, v in row_data.items():
                         if k.lower() == pk_col_real.lower():
                             pk_col = pk_col_real
@@ -1121,35 +1212,25 @@ def handle_request(message):
                             break
             except Exception as e:
                 print(f"[Worker] PK Constraint bulunamadı: {e}")
-                pass
-                
+
             if not pk_col:
-                # Fallback: find 'id' or 'ID'
                 for k, v in row_data.items():
                     if k.lower() == 'id':
                         pk_col = k
                         pk_val = v
                         break
             if not pk_col:
-                # Get the first column as PK
                 pk_col = list(row_data.keys())[0]
                 pk_val = list(row_data.values())[0]
-                
-            # FOR SYSTEM_TIME ALL sorgusu oluştur
-            if isinstance(pk_val, str):
-                pk_val_clean = pk_val.replace("'", "''")
-                history_sql = f"SELECT *, SysStartTime, SysEndTime FROM [{table_name}] FOR SYSTEM_TIME ALL WHERE [{pk_col}] = '{pk_val_clean}' ORDER BY CASE WHEN SysEndTime >= '9999-12-31' THEN SysStartTime ELSE SysEndTime END DESC"
-            else:
-                history_sql = f"SELECT *, SysStartTime, SysEndTime FROM [{table_name}] FOR SYSTEM_TIME ALL WHERE [{pk_col}] = {pk_val} ORDER BY CASE WHEN SysEndTime >= '9999-12-31' THEN SysStartTime ELSE SysEndTime END DESC"
-                
-            print(f"[Worker] Çalıştırılacak History SQL: {history_sql}")
-            
+
+            history_sql = build_row_history_sql(table_name, pk_col, pk_val, dialect)
+            print(f"[Worker] Çalıştırılacak History SQL ({dialect}): {history_sql}")
+
             try:
                 df = pd.read_sql(history_sql, target_engine)
-                # Convert dates
                 for col in df.select_dtypes(include=['datetime64', 'datetime', 'datetimetz']).columns:
                     df[col] = df[col].dt.strftime('%Y-%m-%d %H:%M:%S.%f')
-                    
+
                 final_response.update({
                     "status": "SUCCESS",
                     "resultData": df.to_dict(orient="records"),
@@ -1158,8 +1239,8 @@ def handle_request(message):
             except Exception as e:
                 print(f"[Worker] History Hatası: {e}")
                 err_str = str(e)
-                if "not a system-versioned table" in err_str or "13544" in err_str:
-                    final_response.update({"status": "ERROR", "errorMessage": f"📋 Bu tabloda henüz veri değişikliği yapılmamıştır. Geçmiş kaydı yalnızca UPDATE/DELETE işlemi sonrasında tutulur."})
+                if is_missing_history_error(err_str):
+                    final_response.update({"status": "ERROR", "errorMessage": "Bu tabloda henüz veri değişikliği yapılmamıştır. Geçmiş kaydı yalnızca UPDATE/DELETE işlemi sonrasında tutulur."})
                 else:
                     final_response.update({"status": "ERROR", "errorMessage": err_str})
                 
@@ -1172,43 +1253,40 @@ def handle_request(message):
             if not target_engine:
                 raise Exception("Veritabanı bağlantısı kurulamadı. URL eksik veya hatalı.")
 
-            # ✨ DETERMINISTIC RESTORE (AI KULLANILMAZ) ✨
+            # DETERMINISTIC RESTORE (AI KULLANILMAZ - Tum 5 veritabani destekli)
             if user_prompt.startswith("[SYSTEM_RESTORE]"):
+                dialect = detect_db_dialect(target_engine, raw_payload)
                 payload_str = user_prompt.replace("[SYSTEM_RESTORE]", "").strip()
                 payload = json.loads(payload_str)
-                
-                # Tablo ve PK çözümü
-                match = re.search(r'FROM\s+(?:(?:the|a|an)\s+)?\[?([A-Za-z_][\w\u00C0-\u017F]*)\]?', payload["originalSql"], re.IGNORECASE)
-                if not match: raise Exception("Orijinal sorgudan tablo adı çıkarılamadı.")
-                table_name = match.group(1)
-                
+
+                table_name = extract_table_name_from_sql(payload.get("originalSql", ""))
+                if not table_name:
+                    raise Exception("Orijinal sorgudan tablo adı çıkarılamadı.")
+
                 inspector = inspect(target_engine)
                 pk_col = None
+                pk_val = None
+                row_data = payload["rowData"]
                 try:
                     pk_info = inspector.get_pk_constraint(table_name)
                     if pk_info and pk_info.get('constrained_columns'):
-                        pk_col = pk_info['constrained_columns'][0]
-                except: pass
-                
-                if not pk_col:
-                    pk_col = list(payload["rowData"].keys())[0] # Fallback: ilk kolon
-                    
-                pk_val = payload["rowData"].get(pk_col)
-                if pk_val is None: raise Exception("Primary Key değeri bulunamadı.")
+                        pk_real = pk_info['constrained_columns'][0]
+                        for k, v in row_data.items():
+                            if k.lower() == pk_real.lower():
+                                pk_col = k
+                                pk_val = v
+                                break
+                except Exception:
+                    pass
 
-                # Programmatic UPDATE statement (Hallucination riski yok)
-                set_clauses = []
-                for k, v in payload["rowData"].items():
-                    if k.upper() not in ['SYSSTARTTIME', 'SYSENDTIME']:
-                        if v is None:
-                            set_clauses.append(f"[{k}] = NULL")
-                        else:
-                            val_str = str(v).replace("'", "''")
-                            set_clauses.append(f"[{k}] = '{val_str}'")
-                
-                pk_val_str = str(pk_val).replace("'", "''")
-                generated_sql = f"UPDATE [{table_name}] SET {', '.join(set_clauses)} WHERE [{pk_col}] = '{pk_val_str}';"
-                
+                if not pk_col:
+                    pk_col = list(row_data.keys())[0]
+                    pk_val = row_data.get(pk_col)
+                if pk_val is None:
+                    raise Exception("Primary Key değeri bulunamadı.")
+
+                generated_sql = build_restore_sql(table_name, pk_col, pk_val, row_data, dialect)
+
                 final_response.update({
                     "sqlType": "DML",
                     "generatedSql": generated_sql,
@@ -1222,44 +1300,29 @@ def handle_request(message):
                 r.publish(RESPONSE_CHANNEL, json.dumps(final_response, default=str))
                 return
 
-            # ✨ DETERMINISTIC ARCHIVE LISTING (AI KULLANILMAZ) ✨
+            # DETERMINISTIC ARCHIVE LISTING (AI KULLANILMAZ - Tum 5 veritabani destekli)
             if user_prompt.startswith("[SYSTEM_ARCHIVE]"):
                 dialect = detect_db_dialect(target_engine, raw_payload)
-                if dialect != "mssql":
-                    final_response.update({
-                        "status": "ERROR",
-                        "errorMessage": f"⚠️ Temporal Tablo Geçmişi (System-Versioned History) yalnızca Microsoft SQL Server veritabanlarında desteklenmektedir (Aktif veritabanı: {dialect.upper()})."
-                    })
-                    r.publish(RESPONSE_CHANNEL, json.dumps(final_response, default=str))
-                    return
                 payload_str = user_prompt.replace("[SYSTEM_ARCHIVE]", "").strip()
                 payload = json.loads(payload_str)
-                
-                # Tablo çözümü
-                match = re.search(r'FROM\s+(?:(?:the|a|an)\s+)?\[?([A-Za-z_][\w\u00C0-\u017F]*)\]?', payload["originalSql"], re.IGNORECASE)
-                if not match: 
-                    # Belki UPDATE veya INSERT ile başlıyor
-                    match_dml = re.search(r'(?:UPDATE|INTO)\s+\[?([\w\u00C0-\u017F]+)\]?', payload["originalSql"], re.IGNORECASE)
-                    if match_dml:
-                        table_name = match_dml.group(1)
-                    else:
-                        raise Exception("Sorgudan tablo adı çıkarılamadı.")
-                else:
-                    table_name = match.group(1)
-                
-                archive_sql = f"SELECT TOP 100 *, SysStartTime, SysEndTime FROM [{table_name}] FOR SYSTEM_TIME ALL ORDER BY CASE WHEN SysEndTime >= '9999-12-31' THEN SysStartTime ELSE SysEndTime END DESC"
-                
+
+                table_name = extract_table_name_from_sql(payload.get("originalSql", ""))
+                if not table_name:
+                    raise Exception("Sorgudan tablo adı çıkarılamadı.")
+
+                archive_sql = build_archive_sql(table_name, dialect, limit=100)
+
                 start_exec = time.time()
                 try:
                     df = run_sql_with_engine(target_engine, archive_sql)
                     exec_duration = int((time.time() - start_exec) * 1000)
-                    
+
                     if df is not None and not df.empty:
-                        for col in df.select_dtypes(include=['datetime64', 'datetime']).columns:
+                        for col in df.select_dtypes(include=['datetime64', 'datetime', 'datetimetz']).columns:
                             df[col] = df[col].dt.strftime('%Y-%m-%d %H:%M:%S')
-                            
+
                     final_response.update({
-                        "status": "SUCCESS", 
+                        "status": "SUCCESS",
                         "resultData": df.to_dict(orient="records") if df is not None and not df.empty else [],
                         "generatedSql": archive_sql,
                         "sqlType": "DQL",
@@ -1268,10 +1331,10 @@ def handle_request(message):
                     })
                 except Exception as e:
                     err_str = str(e)
-                    if "not a system-versioned table" in err_str or "13544" in err_str:
+                    if is_missing_history_error(err_str):
                         final_response.update({
-                            "status": "ERROR", 
-                            "errorMessage": f"📋 [{table_name}] tablosunda henüz herhangi bir veri değişikliği (UPDATE/DELETE) yapılmamıştır. Geçmiş kaydı (Temporal History) yalnızca değişiklik yapılan tablolarda tutulur. Bu tabloda bir güncelleme veya silme işlemi gerçekleştirdikten sonra arşive erişebilirsiniz."
+                            "status": "ERROR",
+                            "errorMessage": f"{table_name} tablosunda henüz herhangi bir veri değişikliği (UPDATE/DELETE) yapılmamıştır. Geçmiş kaydı (Temporal History) yalnızca değişiklik yapılan tablolarda tutulur. Bu tabloda bir güncelleme veya silme işlemi gerçekleştirdikten sonra arşive erişebilirsiniz."
                         })
                     else:
                         final_response.update({"status": "ERROR", "errorMessage": "Arşiv listelenirken hata oluştu: " + err_str})
@@ -1285,81 +1348,244 @@ def handle_request(message):
                 r.publish(RESPONSE_CHANNEL, json.dumps(final_response, default=str))
                 return
 
-            # ✨ STANDART AI SORGUSU (AutoGen Self-Correction Destekli) ✨
+            # STANDART AI SORGUSU (Semantic Cache + AutoGen Self-Correction Destekli)
+            total_start = time.time()
             mode = raw_payload.get("needsRefinement", True)
             language = (raw_payload.get("language") or "tr").lower()
             is_en = language == "en"
             try:
-                if is_en:
-                    eng_query = user_prompt
-                else:
-                    with translator_lock:
-                        t_res = translator.process({"rawPrompt": user_prompt})
-                    eng_query = t_res.get("englishPrompt", "").strip() or user_prompt
-
-                if is_request_cancelled(request_id):
-                    print(f"[Worker] Çeviri sonrası istek iptal edildi: {request_id}")
-                    return
-
-                schema = get_schema_meta(
-                    target_engine,
-                    user_query=eng_query,
-                    db_url=target_url,
-                )
-                
                 dialect = detect_db_dialect(target_engine, raw_payload)
-                llm_config = {
+                cache_db_id = raw_payload.get("dbId") if raw_payload.get("dbId") is not None else (raw_payload.get("databaseName") or target_url)
+                cache_user_role = raw_payload.get("userRole") or "ROLE_USER"
+
+                from agents.llm_factory import normalize_llm_config
+                active_llm_cfg = normalize_llm_config({
                     "provider": raw_payload.get("llmProvider") or "ollama",
                     "model": raw_payload.get("llmModel") or "qwen2.5-coder:latest",
                     "baseUrl": raw_payload.get("llmBaseUrl") or "",
                     "apiKey": raw_payload.get("llmApiKey") or "",
-                }
-                analyst_report = ""
-                if mode:
-                    print(f"[Worker] AutoGen Self-Correction İş Akışı Başlatılıyor ({dialect}, {llm_config['provider']}/{llm_config['model']})...")
-                    from agents.autogen_refiner import run_aidb_agent_workflow_sync
-                    workflow_res = run_aidb_agent_workflow_sync(
-                        eng_query,
-                        schema,
-                        request_id=request_id,
-                        cancel_check=is_request_cancelled,
-                        language=language,
-                        engine=target_engine,
-                        dialect=dialect,
-                        llm_config=llm_config,
+                    "supports_native_vision": raw_payload.get("supportsNativeVision"),
+                })
+
+                # 0. MCP SEMANTIC TOOL ROUTER & POLICY INTERCEPTOR (Dis arac gerekmiyorsa saf SQL akisina devam)
+                from agents.document_to_db import SchemaDrivenDocumentMapper
+                is_doc_import_req = SchemaDrivenDocumentMapper.has_import_intent(user_prompt)
+                mcp_res = mcp_orchestrator.process_hybrid_context(
+                    user_prompt,
+                    user_role=cache_user_role,
+                    language=language,
+                    skip_visual_ocr=bool(active_llm_cfg["supports_native_vision"] and is_doc_import_req),
+                    llm_config=active_llm_cfg,
+                )
+                if mcp_res.get("blocked"):
+                    final_response.update({
+                        "status": "ERROR",
+                        "errorMessage": mcp_res.get("error_message") or "MCP araç yetkisi reddedildi.",
+                        "connectionUrl": new_conn_str,
+                        "dbId": raw_payload.get("dbId"),
+                        "rawPrompt": user_prompt,
+                    })
+                    r.publish(RESPONSE_CHANNEL, json.dumps(final_response, default=str))
+                    return
+                mcp_doc_context = mcp_res.get("context_text") or ""
+                mcp_export_file = mcp_res.get("export_target_file")
+                cache_file_name = mcp_res.get("file_name") or "NONE"
+                cache_file_hash = mcp_res.get("file_hash") or "NONE"
+                skip_semantic_cache = bool(mcp_res.get("skip_semantic_cache"))
+
+                # 0b. DOCUMENT-TO-DB (ADAPTIVE MULTIMODAL ROUTER -> SEMA GUDUMLU AKTARIM ONIZLEMESI)
+                mcp_files_read = mcp_res.get("files_read") or []
+                if mcp_files_read:
+                    from agents.document_to_db import (
+                        DocumentLayoutExtractor,
+                        SchemaDrivenDocumentMapper,
+                        AdaptiveMultimodalDocumentRouter,
                     )
-                    if workflow_res.get("cancelled") or is_request_cancelled(request_id):
-                        print(f"[Worker] AutoGen iş akışı kullanıcı tarafından durduruldu: {request_id}")
-                        return
-                    generated_sql = clean_sql(workflow_res.get("generatedSql", ""))
-                    analyst_report = workflow_res.get("report", "")
-                else:
-                    refiner_res = refiner.process({"translatedPrompt": eng_query, "dbSchema": schema, "useSmartMode": False, "dialect": dialect, "llmConfig": llm_config})
-                    if is_request_cancelled(request_id):
-                        print(f"[Worker] Refiner sonrası istek iptal edildi: {request_id}")
-                        return
-                    if refiner_res.get("status") == "REFINER_ERROR" and refiner_res.get("errorMessage"):
-                        raw_ref_err = str(refiner_res.get("errorMessage"))
-                        if "401" in raw_ref_err or "Unauthorized" in raw_ref_err:
-                            raise Exception(
-                                "Active AI model API key is invalid or unauthorized (401). Please check your API key in System Admin."
+                    primary_doc = mcp_files_read[0]
+                    if SchemaDrivenDocumentMapper.has_import_intent(user_prompt) and (
+                        DocumentLayoutExtractor.is_visual_or_pdf(primary_doc)
+                        or "veritaban" in user_prompt.lower()
+                        or "import" in user_prompt.lower()
+                    ):
+                        if not user_can_modify:
+                            final_response.update({
+                                "status": "ERROR",
+                                "errorMessage": (
+                                    "Permission denied: Document-to-DB import requires write access."
+                                    if is_en
+                                    else "Yetki reddedildi: Belgeden veritabanına aktarım için yazma yetkisi gereklidir."
+                                ),
+                                "connectionUrl": new_conn_str,
+                                "dbId": raw_payload.get("dbId"),
+                                "rawPrompt": user_prompt,
+                            })
+                            r.publish(RESPONSE_CHANNEL, json.dumps(final_response, default=str))
+                            return
+
+                        sandbox_root = mcp_orchestrator.servers["filesystem"]["sandbox_root"]
+                        doc_path = os.path.join(sandbox_root, primary_doc)
+                        schema_for_import = get_schema_meta(target_engine, user_query=user_prompt, db_url=target_url)
+                        import_plan = AdaptiveMultimodalDocumentRouter.process_document_to_db(
+                            file_path=doc_path,
+                            schema_context=schema_for_import,
+                            engine=target_engine,
+                            dialect=dialect,
+                            llm_config=active_llm_cfg,
+                            user_query=user_prompt,
+                            language=language,
+                        )
+                        total_duration = int((time.time() - total_start) * 1000)
+                        final_response.update({
+                            "status": "DOCUMENT_IMPORT_PREVIEW",
+                            "sqlType": "DML",
+                            "generatedSql": ";\n".join(import_plan.get("previewSqls") or []),
+                            "resultData": [import_plan],
+                            "answer": import_plan.get("summary") or (
+                                "Document extracted and mapped to database schema. Please review and edit fields before confirming."
                                 if is_en
-                                else "⚠️ Aktif yapay zeka modelinin API anahtarı geçersiz veya yetkisiz (401 Unauthorized). Lütfen Sistem Yönetim Merkezi > Yapay Zeka Model Yönetimi bölümünden kontrol edin."
-                            )
-                        raise Exception(raw_ref_err)
-                    generated_sql = clean_sql(refiner_res.get("generatedSql", ""))
+                                else "Belge okundu ve aktif veritabanı şemasıyla eşleştirildi. Onaylamadan önce alanları inceleyip düzenleyebilirsiniz."
+                            ),
+                            "totalTime": total_duration,
+                            "connectionUrl": new_conn_str,
+                            "dbId": raw_payload.get("dbId"),
+                            "allowDdl": user_can_modify,
+                            "rawPrompt": user_prompt,
+                        })
+                        r.publish(RESPONSE_CHANNEL, json.dumps(final_response, default=str))
+                        return
+
+                # 1. SEMANTIC CACHE KONTROLU (SHA-256 dosya parmak izi ile Content-Addressable Cache)
+                cached_sql = None if skip_semantic_cache else semantic_cache.get_cached_sql(
+                    user_prompt,
+                    cache_db_id,
+                    dialect,
+                    cache_user_role,
+                    file_name=cache_file_name,
+                    file_hash=cache_file_hash,
+                )
+                cache_hit = False
+                analyst_report = ""
+
+                if cached_sql:
+                    cache_hit = True
+                    eng_query = user_prompt
+                    generated_sql = clean_sql(cached_sql)
+                    print(f"[Worker] Semantic Cache Hit! LLM/AutoGen atlandi, canli DB sorgulaniyor: {generated_sql}")
+                else:
+                    if is_en:
+                        eng_query = user_prompt
+                    else:
+                        with translator_lock:
+                            t_res = translator.process({"rawPrompt": user_prompt})
+                        eng_query = t_res.get("englishPrompt", "").strip() or user_prompt
+
+                    if is_request_cancelled(request_id):
+                        print(f"[Worker] Çeviri sonrası istek iptal edildi: {request_id}")
+                        return
+
+                    # 2. CEVIRI SONRASI SEMANTIC CACHE KONTROLU (all-MiniLM-L6-v2 Ingilizce tabanli oldugu icin)
+                    if not skip_semantic_cache and not is_en and eng_query and eng_query.strip().lower() != user_prompt.strip().lower():
+                        cached_sql_en = semantic_cache.get_cached_sql(
+                            eng_query,
+                            cache_db_id,
+                            dialect,
+                            cache_user_role,
+                            file_name=cache_file_name,
+                            file_hash=cache_file_hash,
+                        )
+                        if cached_sql_en:
+                            cache_hit = True
+                            generated_sql = clean_sql(cached_sql_en)
+                            print(f"[Worker] Semantic Cache Hit (EN normalized)! LLM/AutoGen atlandi: {generated_sql}")
+
+                if not cache_hit:
+                    schema = get_schema_meta(
+                        target_engine,
+                        user_query=eng_query,
+                        db_url=target_url,
+                    )
+                    if mcp_doc_context:
+                        schema = f"{schema}\n\n{mcp_doc_context}"
+
+                    llm_config = {
+                        "provider": raw_payload.get("llmProvider") or "ollama",
+                        "model": raw_payload.get("llmModel") or "qwen2.5-coder:latest",
+                        "baseUrl": raw_payload.get("llmBaseUrl") or "",
+                        "apiKey": raw_payload.get("llmApiKey") or "",
+                    }
+                    if mode:
+                        print(f"[Worker] AutoGen Self-Correction İş Akışı Başlatılıyor ({dialect}, {llm_config['provider']}/{llm_config['model']})...")
+                        from agents.autogen_refiner import run_aidb_agent_workflow_sync
+                        workflow_res = run_aidb_agent_workflow_sync(
+                            eng_query,
+                            schema,
+                            request_id=request_id,
+                            cancel_check=is_request_cancelled,
+                            language=language,
+                            engine=target_engine,
+                            dialect=dialect,
+                            llm_config=llm_config,
+                        )
+                        if workflow_res.get("cancelled") or is_request_cancelled(request_id):
+                            print(f"[Worker] AutoGen iş akışı kullanıcı tarafından durduruldu: {request_id}")
+                            return
+                        generated_sql = clean_sql(workflow_res.get("generatedSql", ""))
+                        analyst_report = workflow_res.get("report", "")
+                    else:
+                        refiner_res = refiner.process({"translatedPrompt": eng_query, "dbSchema": schema, "useSmartMode": False, "dialect": dialect, "llmConfig": llm_config})
+                        if is_request_cancelled(request_id):
+                            print(f"[Worker] Refiner sonrası istek iptal edildi: {request_id}")
+                            return
+                        if refiner_res.get("status") == "REFINER_ERROR" and refiner_res.get("errorMessage"):
+                            raw_ref_err = str(refiner_res.get("errorMessage"))
+                            if "401" in raw_ref_err or "Unauthorized" in raw_ref_err:
+                                raise Exception(
+                                    "Active AI model API key is invalid or unauthorized (401). Please check your API key in System Admin."
+                                    if is_en
+                                    else "Aktif yapay zeka modelinin API anahtarı geçersiz veya yetkisiz (401 Unauthorized). Lütfen Sistem Yönetim Merkezi > Yapay Zeka Model Yönetimi bölümünden kontrol edin."
+                                )
+                            raise Exception(raw_ref_err)
+                        generated_sql = clean_sql(refiner_res.get("generatedSql", ""))
 
                 if not generated_sql: raise Exception("Could not generate SQL." if is_en else "SQL üretilemedi.")
                 
                 sql_type = classify_sql(generated_sql)
                 final_response["sqlType"] = sql_type
                 final_response["generatedSql"] = generated_sql
+                final_response["cache_hit"] = cache_hit
 
-                # A) SELECT Sorgusu
+                # A) SELECT Sorgusu (Canli veri her zaman DB'den cekilir, satirlar onbelleklenmez)
                 if sql_type == "DQL":
                     start_exec = time.time()
                     df = run_sql_with_engine(target_engine, generated_sql)
                     exec_duration = int((time.time() - start_exec) * 1000)
+
+                    # Hatasiz calisan SELECT sorgusunun yalnizca SQL sablonunu onbellege kaydet
+                    # (Dinamik klasor taramasi yapildiysa veya belge ekli olmasina ragmen WHERE icermeyen genel sorguysa KAYDETME)
+                    is_unfiltered_doc_query = (
+                        cache_file_name != "NONE"
+                        and "WHERE" not in (generated_sql or "").upper()
+                    )
+                    if not cache_hit and not skip_semantic_cache and not is_unfiltered_doc_query:
+                        semantic_cache.save_to_cache(
+                            user_prompt,
+                            generated_sql,
+                            cache_db_id,
+                            dialect,
+                            cache_user_role,
+                            file_name=cache_file_name,
+                            file_hash=cache_file_hash,
+                        )
+                        if eng_query and eng_query.strip().lower() != user_prompt.strip().lower():
+                            semantic_cache.save_to_cache(
+                                eng_query,
+                                generated_sql,
+                                cache_db_id,
+                                dialect,
+                                cache_user_role,
+                                file_name=cache_file_name,
+                                file_hash=cache_file_hash,
+                            )
                     
                     chart_data = None
                     if not df.empty:
@@ -1367,12 +1593,55 @@ def handle_request(message):
                     for col in df.select_dtypes(include=['datetime64', 'datetime']).columns:
                         df[col] = df[col].dt.strftime('%Y-%m-%d %H:%M:%S')
                     
+                    # Kullanici sonucu dosya olarak kaydetmek/export etmek istediyse Filesystem MCP write_file ile yaz
+                    generated_files = []
+                    if mcp_export_file and "filesystem" in mcp_orchestrator.servers:
+                        try:
+                            sandbox_root = mcp_orchestrator.servers["filesystem"]["sandbox_root"]
+                            out_path = os.path.join(sandbox_root, mcp_export_file)
+                            ext = os.path.splitext(mcp_export_file)[1].lower()
+                            if ext == ".json":
+                                file_body = df.to_json(orient="records", force_ascii=False, indent=2)
+                            elif ext == ".csv":
+                                file_body = df.to_csv(index=False)
+                            else:
+                                file_body = df.to_string(index=False) if not df.empty else "(0 rows)"
+                            mcp_orchestrator.call_tool(
+                                "filesystem",
+                                "write_file",
+                                {"path": out_path, "content": file_body},
+                                user_role=cache_user_role,
+                            )
+                            generated_files.append(mcp_export_file)
+                            print(f"[MCP-Export] Rapor dosyasi olusturuldu: {mcp_export_file}")
+                        except Exception as exp_err:
+                            print(f"[MCP-Export] Dosya yazma hatasi ({mcp_export_file}): {exp_err}")
+
                     fallback_answer = random.choice(ANSWERS_POOL_EN if is_en else ANSWERS_POOL)
+                    # Sorgu canli DB'de basariyla calistiysa sahte dogrulama hatasi metnini gosterme
+                    if analyst_report and (
+                        analyst_report.startswith("Sorgu doğrulama başarısız oldu")
+                        or analyst_report.startswith("Query validation failed")
+                    ):
+                        analyst_report = ""
+                    final_answer_text = analyst_report if analyst_report else fallback_answer
+                    if generated_files:
+                        saved_names = ", ".join(generated_files)
+                        suffix = (
+                            f"\n\nReport file saved: {saved_names}"
+                            if is_en
+                            else f"\n\nRapor dosyası oluşturuldu: {saved_names}"
+                        )
+                        final_answer_text = f"{final_answer_text}{suffix}"
+                    total_duration = int((time.time() - total_start) * 1000)
                     final_response.update({
                         "status": "SUCCESS", "resultData": df.to_dict(orient="records"),
                         "chart": chart_data, 
-                        "answer": analyst_report if analyst_report else fallback_answer,
-                        "executionTime": exec_duration
+                        "answer": final_answer_text,
+                        "executionTime": exec_duration,
+                        "totalTime": total_duration,
+                        "cache_hit": cache_hit,
+                        "generatedFiles": generated_files,
                     })
 
                 # B) DML/DDL veya UNKNOWN Sorgusu (Tam Yetkili Kullanıcılar İçin)
@@ -1391,9 +1660,9 @@ def handle_request(message):
                     final_response.update({
                         "status": "ERROR",
                         "errorMessage": (
-                            f"❌ Permission denied: This operation aims to make permanent changes ({sql_type}) to the database. You only have read access."
+                            f"Permission denied: This operation aims to make permanent changes ({sql_type}) to the database. You only have read access."
                             if is_en
-                            else f"❌ Yetki reddedildi: Bu işlem veritabanı üzerinde kalıcı değişiklik ({sql_type}) yapmayı amaçlamaktadır. Sadece okuma yetkiniz bulunmaktadır."
+                            else f"Yetki reddedildi: Bu işlem veritabanı üzerinde kalıcı değişiklik ({sql_type}) yapmayı amaçlamaktadır. Sadece okuma yetkiniz bulunmaktadır."
                         )
                     })
                 
@@ -1423,6 +1692,9 @@ def handle_request(message):
 def main():
     max_workers = int(os.environ.get("AIDB_WORKER_THREADS", "4"))
     print(f"[*] AIDB Worker Aktif. Dinamik Bağlantı ve Çoklu İş Parçacığı Modu Devrede (ThreadPool={max_workers}).")
+    # MCP araclarini ChromaDB 'mcp_tools' koleksiyonuna arka planda indeksle
+    mcp_init_thread = threading.Thread(target=mcp_orchestrator.initialize, kwargs={"live_discover": True}, daemon=True)
+    mcp_init_thread.start()
     cancel_thread = threading.Thread(target=_listen_cancellations, daemon=True)
     cancel_thread.start()
     p = r.pubsub()
