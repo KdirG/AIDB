@@ -1,6 +1,8 @@
 package com.example.controller;
 
+import com.example.core.command.BaseCommand;
 import com.example.core.command.ConnectionCommand;
+import com.example.core.command.DryRunDmlCommand;
 import com.example.core.command.SqlQueryCommand;
 import com.example.database.entity.User;
 import com.example.database.entity.DatabaseEntity;
@@ -9,7 +11,10 @@ import com.example.database.repository.UserRepository;
 import com.example.database.repository.DatabaseRepository;
 import com.example.database.repository.SystemAiConfigRepository;
 import com.example.messaging.MessageProducer;
+import com.example.service.DmlDryRunService;
 import com.example.service.QueryService;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -36,6 +41,11 @@ public class QueryController {
 
     @Autowired
     private QueryService queryService;
+
+    @Autowired
+    private DmlDryRunService dmlDryRunService;
+
+    private final ObjectMapper objectMapper = new ObjectMapper();
 
     @Autowired
     private UserRepository userRepository;
@@ -138,9 +148,57 @@ public class QueryController {
             command.setTargetDbType(selectedDb.getDbType()); // "mssql" veya "postgresql"
         }
 
+        command.setUserId(username);
         command.setUserRole(role);
         command.setAllowDdl(user.isCanModify()); // Admin panelinden gelen DML/DDL izni
         command.setType("QUERY");
+
+        // Dry-Run Onay (DmlAuditLog) gecmisi varsa [SYSTEM_ARCHIVE] istegini aninda yanitla
+        if (command.getRawPrompt() != null && command.getRawPrompt().startsWith("[SYSTEM_ARCHIVE]")) {
+            try {
+                long startTs = System.currentTimeMillis();
+                String payloadStr = command.getRawPrompt().replace("[SYSTEM_ARCHIVE]", "").trim();
+                JsonNode node = objectMapper.readTree(payloadStr);
+                String originalSql = node.path("originalSql").asText("");
+                String tableName = dmlDryRunService.extractTableNameFromSql(originalSql);
+                List<Map<String, Object>> auditRows = dmlDryRunService.getTableArchiveRows(tableName, 200);
+                if (!auditRows.isEmpty()) {
+                    long elapsed = System.currentTimeMillis() - startTs;
+                    Map<String, Object> ssePayload = new java.util.LinkedHashMap<>();
+                    ssePayload.put("requestId", command.getRequestId());
+                    ssePayload.put("status", "SUCCESS");
+                    ssePayload.put("type", "QUERY");
+                    ssePayload.put("sqlType", "DQL");
+                    ssePayload.put("generatedSql", "-- " + tableName + " tablosu sistem arşivi (" + auditRows.size() + " geçmiş kayıt)");
+                    ssePayload.put("resultData", auditRows);
+                    ssePayload.put("executionTime", elapsed);
+                    ssePayload.put("answer", tableName + " tablosuna ait geçmiş kayıtlar getirildi. Listeden dilediğiniz satırı 'Geri Yükle' ile kurtarabilirsiniz.");
+                    SseController.sendNotification(command.getRequestId(), objectMapper.writeValueAsString(ssePayload));
+                    return ResponseEntity.ok(Map.of("requestId", command.getRequestId(), "status", "SENT"));
+                }
+            } catch (Exception ignored) {
+                // Audit kaydi okunamazsa mevcut Python Temporal History akisina devam et
+            }
+        }
+
+        // Sorgu doğrudan UPDATE veya DELETE ise kilitlemesiz DryRunDmlCommand akışına yönlendir
+        BaseCommand resolvedCommand = command.resolveExecutionCommand();
+        if (resolvedCommand instanceof DryRunDmlCommand) {
+            if (!role.contains("ADMIN") && !user.isCanModify()) {
+                return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                        .body(Map.of("error", "DML (UPDATE/DELETE) işlemleri için yazma yetkiniz bulunmamaktadır."));
+            }
+            try {
+                Map<String, Object> dryRunResult = dmlDryRunService.dryRun((DryRunDmlCommand) resolvedCommand);
+                return ResponseEntity.ok(dryRunResult);
+            } catch (SecurityException se) {
+                return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                        .body(Map.of("error", se.getMessage()));
+            } catch (IllegalArgumentException iae) {
+                return ResponseEntity.badRequest()
+                        .body(Map.of("error", iae.getMessage()));
+            }
+        }
 
         // Admin tarafından belirlenen aktif AI model yapılandırmasını sunucu tarafında zorunlu uygula
         SystemAiConfig activeAi = aiConfigRepository.findFirstByActiveTrue().orElseGet(SystemAiConfig::new);
@@ -190,6 +248,23 @@ public class QueryController {
         command.setType("HISTORY_QUERY");
 
         System.out.println("[AIDB-LOG] Temporal History Sorgusu Yönlendiriliyor. Hedef DB: " + (command.getDbId() != null ? command.getDbId() : "Manuel"));
+
+        // Dry-Run Onay (DmlAuditLog) gecmisi varsa satir zaman cizelgesini aninda dondur
+        try {
+            String tableName = dmlDryRunService.extractTableNameFromSql(command.getOriginalSql());
+            List<Map<String, Object>> rowHistory = dmlDryRunService.getRowHistoryRows(tableName, command.getRowData());
+            if (!rowHistory.isEmpty()) {
+                Map<String, Object> ssePayload = new java.util.LinkedHashMap<>();
+                ssePayload.put("requestId", command.getRequestId());
+                ssePayload.put("status", "SUCCESS");
+                ssePayload.put("type", "HISTORY_QUERY");
+                ssePayload.put("resultData", rowHistory);
+                ssePayload.put("generatedSql", "-- " + tableName + " satır geçmişi (" + rowHistory.size() + " versiyon)");
+                SseController.sendNotification(command.getRequestId(), objectMapper.writeValueAsString(ssePayload));
+                return ResponseEntity.ok(Map.of("requestId", command.getRequestId(), "status", "SENT"));
+            }
+        } catch (Exception ignored) {
+        }
 
         messageProducer.sendCommand(command);
 
