@@ -21,18 +21,22 @@ export function SqlTerminal({ sql }: SqlTerminalProps) {
     setTimeout(() => setCopied(false), 2000)
   }
 
-  // Temel SQL sözdizimi renklendirmesi
+  // Tek geçişli (single-pass) güvenli SQL sözdizimi renklendirmesi
   const highlightSql = (code: string) => {
-    const keywords = /\b(SELECT|FROM|WHERE|JOIN|LEFT|RIGHT|INNER|OUTER|ON|AND|OR|NOT|IN|LIKE|AS|ORDER|BY|GROUP|HAVING|LIMIT|OFFSET|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|TABLE|INDEX|WITH|UNION|ALL|DISTINCT|COUNT|SUM|AVG|MIN|MAX|CASE|WHEN|THEN|ELSE|END|NULL|IS|BETWEEN|EXISTS|TOP)\b/gi
-    const strings = /('.*?')/g
-    const numbers = /\b(\d+)\b/g
-    const comments = /(--.*$)/gm
-    
-    return code
-      .replace(keywords, '<span class="text-primary font-medium">$1</span>')
-      .replace(strings, '<span class="text-amber-400">$1</span>')
-      .replace(numbers, '<span class="text-sky-400">$1</span>')
-      .replace(comments, '<span class="text-muted-foreground">$1</span>')
+    const escaped = (code || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+
+    const tokenRegex = /(--[^\n]*)|('(?:''|[^'])*')|\b(SELECT|FROM|WHERE|SET|VALUES|INTO|JOIN|LEFT|RIGHT|INNER|OUTER|ON|AND|OR|NOT|IN|LIKE|AS|ORDER|BY|GROUP|HAVING|LIMIT|OFFSET|FETCH|FIRST|ROWS|ONLY|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|TABLE|INDEX|WITH|UNION|ALL|DISTINCT|COUNT|SUM|AVG|MIN|MAX|CASE|WHEN|THEN|ELSE|END|NULL|IS|BETWEEN|EXISTS|TOP)\b|\b(\d+(?:\.\d+)?)\b/gi
+
+    return escaped.replace(tokenRegex, (match, comment, str, keyword, num) => {
+      if (comment) return `<span class="text-muted-foreground">${comment}</span>`
+      if (str) return `<span class="text-amber-400">${str}</span>`
+      if (keyword) return `<span class="text-primary font-medium">${keyword}</span>`
+      if (num) return `<span class="text-sky-400">${num}</span>`
+      return match
+    })
   }
 
   return (

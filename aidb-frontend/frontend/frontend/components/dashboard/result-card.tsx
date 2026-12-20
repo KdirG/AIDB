@@ -1,7 +1,7 @@
 'use client'
 
 import { useState } from 'react'
-import { Gauge, Rows3, Table, ArrowLeftRight } from 'lucide-react'
+import { Gauge, Rows3, Table, ArrowLeftRight, Clock, Zap } from 'lucide-react'
 import { SqlTerminal } from './sql-terminal'
 import { DataTable } from './data-table'
 import { ActionBar } from './action-bar'
@@ -16,11 +16,15 @@ interface ResultCardProps {
   onGenerateChart?: () => void
   onRestoreAction?: (prompt: string) => void
   executionTime?: number
+  totalTime?: number
+  cacheHit?: boolean
   rowCount?: number
 }
 
-export function ResultCard({ sql, data, onGenerateChart, onRestoreAction, executionTime, rowCount }: ResultCardProps) {
+export function ResultCard({ sql, data, onGenerateChart, onRestoreAction, executionTime, totalTime, cacheHit, rowCount }: ResultCardProps) {
   const { language } = useI18n()
+  const isTr = language === 'tr'
+  const formatDuration = (ms: number) => (ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${ms}ms`)
   const [isHistoryOpen, setIsHistoryOpen] = useState(false)
   const [isHistoryLoading, setIsHistoryLoading] = useState(false)
   const [historyData, setHistoryData] = useState<any[]>([])
@@ -35,8 +39,10 @@ export function ResultCard({ sql, data, onGenerateChart, onRestoreAction, execut
     setIsHistoryLoading(true)
     
     try {
-      const activeDb = localStorage.getItem('aidb_active_db')
+      const activeDb = sessionStorage.getItem('aidb_active_db') || localStorage.getItem('aidb_active_db')
       const dbId = activeDb ? parseInt(activeDb) : null
+      const connectionUrl = sessionStorage.getItem('aidb_active_db_url') || undefined
+      const targetDbType = sessionStorage.getItem('aidb_active_db_type') || undefined
 
       const res = await fetch(`${getApiEndpoint()}/api/v1/history`, {
         method: 'POST',
@@ -46,6 +52,8 @@ export function ResultCard({ sql, data, onGenerateChart, onRestoreAction, execut
         },
         body: JSON.stringify({
           dbId: dbId,
+          connectionUrl: connectionUrl,
+          targetDbType: targetDbType,
           originalSql: sql,
           rowData: row
         })
@@ -117,18 +125,29 @@ export function ResultCard({ sql, data, onGenerateChart, onRestoreAction, execut
           </div>
         </div>
 
-        <div className="flex items-center gap-4 text-[11px] font-medium text-muted-foreground">
-
+        <div className="flex flex-wrap items-center gap-3 text-[11px] font-medium text-muted-foreground">
+          {cacheHit && (
+            <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/20 text-emerald-500 font-semibold">
+              <Zap className="w-3 h-3" />
+              <span>{isTr ? 'Hızlı Önbellek' : 'Fast Cache'}</span>
+            </div>
+          )}
+          {totalTime !== undefined && (
+            <div className="flex items-center gap-1.5" title={isTr ? 'Toplam yanıt süresi (AI + Veritabanı)' : 'Total response time (AI + Database)'}>
+              <Clock className="w-3 h-3" />
+              <span>{isTr ? 'Toplam:' : 'Total:'} {formatDuration(totalTime)}</span>
+            </div>
+          )}
           {executionTime !== undefined && (
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1.5" title={isTr ? 'Veritabanı SQL çalışma süresi' : 'Database SQL execution time'}>
               <Gauge className="w-3 h-3" />
-              <span>{executionTime}ms</span>
+              <span>SQL: {formatDuration(executionTime)}</span>
             </div>
           )}
           {rowCount !== undefined && (
             <div className="flex items-center gap-1.5">
               <Rows3 className="w-3 h-3" />
-              <span>{rowCount.toLocaleString()} satır</span>
+              <span>{rowCount.toLocaleString()} {isTr ? 'satır' : 'rows'}</span>
             </div>
           )}
         </div>

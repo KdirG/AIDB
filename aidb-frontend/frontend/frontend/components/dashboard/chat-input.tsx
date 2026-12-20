@@ -1,35 +1,47 @@
 'use client'
 
 import React, { useState, useRef, useEffect } from 'react'
-import { Send, Loader2, Database } from 'lucide-react'
+import { Send, Loader2, Database, Paperclip, FileText, X, BarChart3, Search } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { ModeToggle } from './mode-toggle'
 import { useI18n } from '@/lib/i18n-context'
 
+const ACCEPTED_DOC_TYPES = '.txt,.csv,.json,.xml,.md,.log,.pdf,.png,.jpg,.jpeg'
+
 interface ChatInputProps {
   onSubmit: (message: string) => void
-  onStop?: () => void // ✨ YENİ: Sorgu durdurma için eklendi
+  onStop?: () => void
   isLoading: boolean
   mode: 'quick' | 'smart'
   onModeChange: (mode: 'quick' | 'smart') => void
   initialValue?: string
   activeDbName?: string
   topSlot?: React.ReactNode
+  activeDocument?: string | null
+  isUploadingDocument?: boolean
+  onUploadDocument?: (file: File) => void
+  onClearDocument?: () => void
 }
 
 export function ChatInput({
   onSubmit,
-  onStop, // ✨ Prop olarak aldık
+  onStop,
   isLoading,
   mode,
   onModeChange,
   initialValue,
   activeDbName,
   topSlot,
+  activeDocument,
+  isUploadingDocument = false,
+  onUploadDocument,
+  onClearDocument,
 }: ChatInputProps) {
-  const { t } = useI18n()
+  const { t, language } = useI18n()
+  const isTr = language === 'tr'
   const [input, setInput] = useState('')
   const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const fileInputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     if (initialValue) {
@@ -85,7 +97,97 @@ export function ChatInput({
           </div>
         ) : null}
 
+        {activeDocument && (
+          <div className="flex flex-wrap items-center gap-2 px-1 animate-in fade-in slide-in-from-bottom-1">
+            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-primary/10 border border-primary/25 text-xs font-semibold text-primary">
+              <FileText className="w-3.5 h-3.5" />
+              <span className="max-w-[200px] truncate">{activeDocument}</span>
+              <button
+                type="button"
+                onClick={onClearDocument}
+                className="ml-0.5 p-0.5 rounded-full hover:bg-primary/20 text-primary transition-colors"
+                title={isTr ? 'Belgeyi kaldır' : 'Remove document'}
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+
+            <button
+              type="button"
+              disabled={isLoading || !activeDbName}
+              onClick={() =>
+                onSubmit(
+                  isTr
+                    ? 'Bu belgeyi veritabanı kayıtlarıyla karşılaştır'
+                    : 'Compare this document with database records'
+                )
+              }
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-secondary/70 hover:bg-secondary border border-border text-xs font-medium text-foreground transition-all active:scale-95 disabled:opacity-50"
+            >
+              <BarChart3 className="w-3.5 h-3.5 text-primary" />
+              <span>{isTr ? 'Bu belgeyi veritabanı kayıtlarıyla karşılaştır' : 'Compare this document with database records'}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={isLoading || !activeDbName}
+              onClick={() =>
+                onSubmit(
+                  isTr
+                    ? 'Belgedeki kurallara uymayan kayıtları bul'
+                    : 'Find records that violate the rules in this document'
+                )
+              }
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-secondary/70 hover:bg-secondary border border-border text-xs font-medium text-foreground transition-all active:scale-95 disabled:opacity-50"
+            >
+              <Search className="w-3.5 h-3.5 text-amber-500" />
+              <span>{isTr ? 'Belgedeki kurallara uymayan kayıtları bul' : 'Find records that violate the rules in this document'}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={isLoading || !activeDbName}
+              onClick={() =>
+                onSubmit(
+                  isTr
+                    ? 'Bu belgeyi veritabanına aktar'
+                    : 'Import this document into database'
+                )
+              }
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-secondary/70 hover:bg-secondary border border-border text-xs font-medium text-foreground transition-all active:scale-95 disabled:opacity-50"
+            >
+              <Database className="w-3.5 h-3.5 text-primary" />
+              <span>{isTr ? 'Bu belgeyi veritabanına aktar' : 'Import this document into database'}</span>
+            </button>
+          </div>
+        )}
+
         <div className="relative flex items-end shadow-sm bg-secondary/20 rounded-xl border border-border transition-all duration-500 hover:shadow-md focus-within:border-primary focus-within:ring-1 focus-within:ring-primary focus-within:shadow-[0_8px_30px_rgb(5,150,105,0.12)] focus-within:-translate-y-1">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept={ACCEPTED_DOC_TYPES}
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0]
+              if (file) onUploadDocument?.(file)
+              e.target.value = ''
+            }}
+          />
+          <button
+            type="button"
+            disabled={isUploadingDocument}
+            onClick={() => fileInputRef.current?.click()}
+            title={isTr ? 'Belge Ekle' : 'Attach Document'}
+            aria-label={isTr ? 'Belge Ekle' : 'Attach Document'}
+            className="ml-2 mb-2.5 p-2 rounded-lg text-muted-foreground hover:text-primary hover:bg-primary/10 transition-colors cursor-pointer disabled:opacity-50 flex-shrink-0"
+          >
+            {isUploadingDocument ? (
+              <Loader2 className="w-5 h-5 animate-spin text-primary" />
+            ) : (
+              <Paperclip className="w-5 h-5" />
+            )}
+          </button>
           <textarea
             ref={textareaRef}
             value={input}
@@ -96,7 +198,7 @@ export function ChatInput({
             disabled={isLoading || !activeDbName} 
             rows={1}
             autoFocus
-            className="flex-1 max-h-[300px] min-h-[56px] w-full px-4 py-4 pr-32 text-[15px] bg-transparent resize-none outline-none placeholder:text-muted-foreground/70 disabled:opacity-50 !ring-0 !border-0 leading-relaxed"
+            className="flex-1 max-h-[300px] min-h-[56px] w-full px-3 py-4 pr-32 text-[15px] bg-transparent resize-none outline-none placeholder:text-muted-foreground/70 disabled:opacity-50 !ring-0 !border-0 leading-relaxed"
           />
           <div className="absolute right-2 bottom-2 flex items-center gap-2">
             <ModeToggle mode={mode} onModeChange={onModeChange} />
