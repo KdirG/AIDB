@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "filesystem": {
+      "enabled": true,
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "./shared-docs"
+      ],
+      "sandboxRoot": "./shared-docs",
+      "description": "Local filesystem MCP server sandboxed strictly to ./shared-docs"
+    }
+  }
+}
