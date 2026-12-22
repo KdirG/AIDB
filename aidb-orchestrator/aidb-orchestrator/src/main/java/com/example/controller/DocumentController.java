@@ -28,11 +28,10 @@ import java.util.stream.Stream;
 
 @RestController
 @RequestMapping("/api/docs")
-@CrossOrigin(origins = {"http://localhost:3000", "http://localhost:3001", "tauri://localhost"})
 public class DocumentController {
 
     private static final Set<String> ALLOWED_EXTENSIONS = new HashSet<>(Arrays.asList(
-            ".txt", ".csv", ".json", ".xml", ".md", ".log", ".pdf", ".png", ".jpg", ".jpeg"
+            ".txt", ".csv", ".json", ".xml", ".md", ".log", ".pdf", ".png", ".jpg", ".jpeg", ".xlsx"
     ));
 
     private Path resolveSharedDocsRoot() throws IOException {

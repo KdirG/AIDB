@@ -1,7 +1,7 @@
 [English](README.md) | [Türkçe](README.tr.md)
 
 <p align="center">
-  <img src="aidb-frontend/frontend/frontend/public/logo.png" alt="AIDB Logo" width="110" />
+  <img src="aidb-frontend/public/logo.png" alt="AIDB Logo" width="110" />
 </p>
 
 # AIDB
@@ -104,10 +104,10 @@ flowchart TD
 
 | Yol | Açıklama |
 | :--- | :--- |
-| `aidb-frontend/frontend/frontend` | Next.js 16 + React 19 arayüzü, Tailwind CSS, Plotly/Recharts grafikleri, Playwright testleri ve Tauri 2 masaüstü kabuğu |
+| `aidb-frontend` | Next.js 16 + React 19 arayüzü, Tailwind CSS, Plotly/Recharts grafikleri, Playwright testleri ve Tauri 2 masaüstü kabuğu |
 | `aidb-orchestrator/aidb-orchestrator` | JWT kimlik doğrulama, RBAC, AES-256 şifreleme, veritabanı diyalekt stratejileri, SSE, Dosya API ve DML Dry-Run / Undo içeren Spring Boot servisi |
 | `aidb-intelligence/intelligence-service` | Vanna RAG, AutoGen v0.4+ düzeltme döngüsü, `sqlglot` AST doğrulayıcı, Semantic Cache, MCP istemcisi, Document-to-DB ve Privacy Shield içeren Python worker |
-| `infastracture` | Windows başlatma/durdurma betikleri (`start-aidb-*.bat`, `stop-aidb.bat`), birleşik test koşucusu (`run-tests.ps1`) ve örnek şemalar (`pagila`, `Chinook_Oracle.sql`) |
+| `infrastructure` | Windows başlatma/durdurma betikleri (`start-aidb-*.bat`, `stop-aidb.bat`), birleşik test koşucusu (`run-tests.ps1`) ve örnek şemalar (`pagila`, `Chinook_Oracle.sql`) |
 | `shared-docs` | `/api/docs/*` ve Filesystem MCP sunucusunun erişebildiği varsayılan sandbox klasörü |
 | `docker-compose.yml` | Redis, Orchestrator, Intelligence Worker ve Frontend için çoklu konteyner tanımı |
 | `.github/workflows/docker-publish.yml` | Servis imajlarını GHCR'ye yayınlayan GitHub Actions iş akışı |
@@ -259,11 +259,11 @@ docker compose up -d
 
 #### Windows Hızlı Başlatma Betikleri
 
-`infastracture/` klasöründeki yardımcı betikler:
+`infrastructure/` klasöründeki yardımcı betikler:
 
-- `infastracture/start-aidb-web.bat` — Ollama kontrolü, Redis, Java Orchestrator (`:8089`), Python Intelligence Worker ve Next.js arayüzünü (`:3000`) başlatır.
-- `infastracture/start-aidb-desktop.bat` — arka uç servislerini açıp Tauri masaüstü penceresini (`npx tauri dev`) başlatır.
-- `infastracture/stop-aidb.bat` — yerel olarak çalışan AIDB servislerini durdurur.
+- `infrastructure/start-aidb-web.bat` — Ollama kontrolü, Redis, Java Orchestrator (`:8089`), Python Intelligence Worker ve Next.js arayüzünü (`:3000`) başlatır.
+- `infrastructure/start-aidb-desktop.bat` — arka uç servislerini açıp Tauri masaüstü penceresini (`npx tauri dev`) başlatır.
+- `infrastructure/stop-aidb.bat` — yerel olarak çalışan AIDB servislerini durdurur.
 
 #### Manuel Başlatma (Platform Bağımsız)
 
@@ -285,21 +285,14 @@ python worker.py
 3. **Frontend (`:3000`):**
 
 ```bash
-cd aidb-frontend/frontend/frontend
+cd aidb-frontend
 npm install
 npm run dev
 ```
 
-### Varsayılan Başlangıç Hesapları
+### İlk Kurulum (Yönetici Hesabı Oluşturma)
 
-İlk açılışta (`BasicApplication.java`), `users` tablosunda bu kayıtlar yoksa iki varsayılan kullanıcı oluşturulur:
-
-| Kullanıcı Adı | Şifre | Rol |
-| :--- | :--- | :--- |
-| `admin` | `admin123` | `ROLE_ADMIN` |
-| `kadir` | `kadir123` | `ROLE_USER` |
-
-Uygulamayı yerel ağ dışına açmadan önce bu hesapların şifrelerini değiştirmeniz önerilir.
+AIDB koda gömülü varsayılan hesap/şifre içermez. Boş bir sistem veritabanıyla ilk açılışta giriş ekranı otomatik olarak **İlk Kurulum** moduna geçer (`POST /api/v1/auth/setup`) ve en az 8 karakterli şifreyle ilk `ROLE_ADMIN` hesabını belirlemenizi ister. İlk yönetici oluşturulduktan sonra kurulum ucu kalıcı olarak kilitlenir (`403 Forbidden`).
 
 ---
 
@@ -312,7 +305,9 @@ Uygulamayı yerel ağ dışına açmadan önce bu hesapların şifrelerini deği
 | `ORCHESTRATOR_PORT` | `8089` | Java orkestratör portu |
 | `FRONTEND_PORT` | `3000` | Next.js arayüz portu |
 | `NEXT_PUBLIC_API_URL` | `http://localhost:8089` | Tarayıcı veya masaüstü istemcisinin erişeceği orkestratör adresi |
-| `AIDB_DB_ENCRYPTION_KEY` | `AIDB-System-AES256-Key-2026` | `CryptoConverter` için AES-256 şifreleme anahtarı |
+| `AIDB_DB_ENCRYPTION_KEY` | *(zorunlu)* | `CryptoConverter` için AES-256 şifreleme anahtarı |
+| `AIDB_JWT_SECRET` | *(zorunlu)* | `JwtUtils` için JWT imzalama anahtarı (en az 32 karakter) |
+| `AIDB_ALLOWED_ORIGINS` | `http://localhost:3000,http://localhost:3001,tauri://localhost` | Merkezi CORS izinli kaynak listesi (virgülle ayrılmış) |
 | `AIDB_REDIS_EMBEDDED` | `true` (yerel) / `false` (Docker) | Orkestratör içindeki gömülü Redis servisini açar/kapatır |
 | `SPRING_REDIS_HOST` / `REDIS_HOST` | `localhost` / `redis` | Java ve Python servislerinin bağlanacağı Redis adresi |
 | `SPRING_REDIS_PORT` / `REDIS_PORT` | `6379` | Redis portu |
@@ -359,7 +354,7 @@ LLM sağlayıcıları (yerel Ollama, Gemini, OpenAI, Groq) `.env` dosyasına sab
 Windows ortamında tüm test paketlerini tek seferde çalıştırmak için:
 
 ```powershell
-.\infastracture\run-tests.ps1
+.\infrastructure\run-tests.ps1
 ```
 
 Her katmanı ayrı ayrı çalıştırmak için:
@@ -374,7 +369,7 @@ cd aidb-orchestrator/aidb-orchestrator
 mvn test --no-transfer-progress
 
 # 3. Frontend TypeScript kontrolü ve Playwright E2E testleri
-cd aidb-frontend/frontend/frontend
+cd aidb-frontend
 npm run typecheck
 npm run test:e2e
 ```

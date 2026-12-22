@@ -286,7 +286,8 @@ class DatabaseExecutorAgent(BaseChatAgent):
                     if len(rows) == 0:
                         feedback = (
                             "LOGICAL_ERROR: Sorgu çalıştı ama 0 satır döndü (Empty Result). "
-                            "Filtre değerlerini, WHERE koşullarını veya tarih formatlarını şemaya bakarak düzeltin."
+                            "Sadece büyük/küçük harf duyarlılığı, JOIN anahtarı veya tarih fonksiyonu hatası varsa düzeltin. "
+                            "Kullanıcının istemediği yeni WHERE filtreleri veya sayısal değerler (tutar, ID vb.) KESİNLİKLE UYDURMAYIN."
                         )
                     else:
                         sample_data = [dict(zip(column_names, row)) for row in rows[:3]]
@@ -335,6 +336,8 @@ async def run_aidb_agent_workflow(
     engine=None,
     dialect: str = "mssql",
     llm_config: dict = None,
+    conversation_context: str = "",
+    previous_sql: str = "",
 ) -> dict:
     """
     AutoGen v0.4+ asenkron iş akışını başlatan ana fonksiyon.
@@ -405,6 +408,19 @@ async def run_aidb_agent_workflow(
                 "- If DatabaseExecutorAgent returns COVERAGE_ERROR, you MUST add the missing column/filter and follow the required Join Path, then regenerate the SQL.\n"
             )
 
+        followup_prompt_block = ""
+        if conversation_context or previous_sql:
+            prev_sql_section = f"\nPREVIOUS EXECUTED SQL:\n```sql\n{previous_sql}\n```\n" if previous_sql else ""
+            followup_prompt_block = (
+                "\nFOLLOW-UP CONVERSATION CONTEXT:\n"
+                f"{conversation_context}\n"
+                f"{prev_sql_section}"
+                "FOLLOW-UP RULES:\n"
+                "- This request refines or builds upon the prior query above.\n"
+                "- Reuse the verified tables, joins, and WHERE scope from PREVIOUS EXECUTED SQL unless the user explicitly changes them.\n"
+                "- If the follow-up asks for UPDATE or DELETE on those records, preserve the exact WHERE filter from PREVIOUS EXECUTED SQL (NEVER emit an unfiltered UPDATE/DELETE).\n"
+            )
+
         # 2. SQL Expert Ajanı
         sql_expert = AssistantAgent(
             name="SQL_Expert_Agent",
@@ -413,8 +429,9 @@ async def run_aidb_agent_workflow(
 Your only job is to write a valid {dialect_name} query based on the user request and the DB schema.
 DIALECT RULES: {dialect_rule}
 You MUST ONLY use table and column names that explicitly exist in DB SCHEMA below. NEVER invent or guess column names (e.g., StockLevel, Category) that are not in DB SCHEMA.
+NEVER invent extra WHERE filters, amounts, dates, or literal values that were not explicitly requested by the user.
 You MUST ALWAYS output your SQL query in a ```sql ... ``` block. Do NOT write any other text or explanation outside the code block.
-{rule_contract_prompt}
+{rule_contract_prompt}{followup_prompt_block}
 DB SCHEMA:
 {schema_context}
 
@@ -600,6 +617,8 @@ def run_aidb_agent_workflow_sync(
     engine=None,
     dialect: str = "mssql",
     llm_config: dict = None,
+    conversation_context: str = "",
+    previous_sql: str = "",
 ) -> dict:
     """
     worker.py gibi senkron kod yapılarından asenkron AutoGen iş akışını çalıştırmak için
@@ -624,5 +643,7 @@ def run_aidb_agent_workflow_sync(
             engine=engine,
             dialect=dialect,
             llm_config=llm_config,
+            conversation_context=conversation_context,
+            previous_sql=previous_sql,
         )
     )

@@ -10,6 +10,12 @@
       ],
       "sandboxRoot": "./shared-docs",
       "description": "Local filesystem MCP server sandboxed strictly to ./shared-docs"
+    },
+    "email": {
+      "enabled": true,
+      "type": "builtin_email",
+      "sandboxRoot": "./shared-docs",
+      "description": "Built-in SMTP Email and Webhook MCP server for on-demand report delivery (fail-closed write policy)"
     }
   }
 }

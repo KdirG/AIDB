@@ -3,6 +3,7 @@ package com.example.core.orchestrator.config;
 import com.example.auth.AuthTokenFilter;
 import com.example.auth.UserDetailsServiceImpl;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
@@ -16,8 +17,14 @@ import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
+import org.springframework.web.cors.CorsConfiguration;
+import org.springframework.web.cors.CorsConfigurationSource;
+import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 
 import javax.servlet.http.HttpServletResponse;
+import java.util.Arrays;
+import java.util.List;
+import java.util.stream.Collectors;
 
 @Configuration
 @EnableWebSecurity
@@ -27,6 +34,9 @@ public class WebSecurityConfig extends WebSecurityConfigurerAdapter {
     @Autowired
     private UserDetailsServiceImpl userDetailsService;
 
+    @Value("${aidb.security.allowed-origins:http://localhost:3000,http://localhost:3001,tauri://localhost}")
+    private String allowedOrigins;
+
     @Bean
     public AuthTokenFilter authenticationJwtTokenFilter() {
         return new AuthTokenFilter();
@@ -35,6 +45,24 @@ public class WebSecurityConfig extends WebSecurityConfigurerAdapter {
     @Bean
     public PasswordEncoder passwordEncoder() {
         return new BCryptPasswordEncoder();
+    }
+
+    @Bean
+    public CorsConfigurationSource corsConfigurationSource() {
+        List<String> origins = Arrays.stream(allowedOrigins.split(","))
+                .map(String::trim)
+                .filter(s -> !s.isEmpty())
+                .collect(Collectors.toList());
+
+        CorsConfiguration config = new CorsConfiguration();
+        config.setAllowedOrigins(origins);
+        config.setAllowedMethods(Arrays.asList("GET", "POST", "PUT", "DELETE", "OPTIONS"));
+        config.setAllowedHeaders(Arrays.asList("*"));
+        config.setAllowCredentials(true);
+
+        UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
+        source.registerCorsConfiguration("/**", config);
+        return source;
     }
 
     @Override
@@ -58,21 +86,9 @@ public class WebSecurityConfig extends WebSecurityConfigurerAdapter {
             }).and()
             .sessionManagement().sessionCreationPolicy(SessionCreationPolicy.STATELESS).and()
             .authorizeRequests()
-            // 1. Giriş ve Kayıt yolları açık
             .antMatchers("/api/v1/auth/**").permitAll()
-            
-            // 2. KRİTİK: SSE (Server-Sent Events) abonelik yolunu herkese açıyoruz.
-            // Tarayıcı EventSource isteğine Header ekleyemediği için burayı permitAll yapmazsak 
-            // bağlantı kurulamaz ve "Zaman Aşımı" hatası alırsın.
             .antMatchers("/api/sse/subscribe/**").permitAll()
-            
-            // 3. H2-Console kullanımı için
-            .antMatchers("/h2-console/**").permitAll()
-            
-            // OPTIONS isteklerine (CORS için) izin ver
             .antMatchers(HttpMethod.OPTIONS, "/**").permitAll()
-            
-            // Geri kalan tüm API'lar (Query, History, DB Connect vb.) kilitli!
             .anyRequest().authenticated();
 
         http.headers().frameOptions().sameOrigin();

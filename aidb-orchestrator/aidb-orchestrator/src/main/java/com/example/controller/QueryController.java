@@ -33,7 +33,6 @@ import java.util.regex.Pattern;
 import java.util.List;
 @RestController
 @RequestMapping("/api/v1")
-@CrossOrigin(origins = {"http://localhost:3000", "http://localhost:3001", "tauri://localhost"})
 public class QueryController {
 
     @Autowired
@@ -207,12 +206,52 @@ public class QueryController {
         command.setLlmBaseUrl(activeAi.getBaseUrl() != null ? activeAi.getBaseUrl() : "");
         command.setLlmApiKey(activeAi.getApiKey() != null ? activeAi.getApiKey() : "");
 
+        // Follow-up konusma gecmisini guvenli boyut ve alanlarla sinirla (maksimum son 5 tur, ham satir verisi yok)
+        command.setConversationHistory(sanitizeConversationHistory(command.getConversationHistory()));
+
         System.out.println("[AIDB-LOG] Sorgu Yönlendiriliyor: " + command.getRawPrompt() + " | Model: " + activeAi.getProvider() + "/" + activeAi.getModelName());
 
         // 5. Mesajı Redis'e fırlat
         messageProducer.sendCommand(command);
 
         return ResponseEntity.ok(Map.of("requestId", command.getRequestId(), "status", "SENT"));
+    }
+
+    private List<Map<String, Object>> sanitizeConversationHistory(List<Map<String, Object>> rawHistory) {
+        List<Map<String, Object>> clean = new java.util.ArrayList<>();
+        if (rawHistory == null || rawHistory.isEmpty()) {
+            return clean;
+        }
+        int start = Math.max(0, rawHistory.size() - 5);
+        for (int i = start; i < rawHistory.size(); i++) {
+            Map<String, Object> item = rawHistory.get(i);
+            if (item == null) continue;
+            String prompt = item.get("prompt") != null ? String.valueOf(item.get("prompt")).trim() : "";
+            String sql = item.get("generatedSql") != null ? String.valueOf(item.get("generatedSql")).trim() : "";
+            if (prompt.isEmpty() && sql.isEmpty()) continue;
+            if (prompt.length() > 500) prompt = prompt.substring(0, 500);
+            if (sql.length() > 2000) sql = sql.substring(0, 2000);
+            Map<String, Object> turn = new java.util.LinkedHashMap<>();
+            turn.put("prompt", prompt);
+            turn.put("generatedSql", sql);
+            Object colsObj = item.get("columns");
+            if (colsObj instanceof List<?>) {
+                List<String> cols = new java.util.ArrayList<>();
+                for (Object c : (List<?>) colsObj) {
+                    if (c != null && cols.size() < 25) {
+                        String cs = String.valueOf(c).trim();
+                        if (!cs.isEmpty()) cols.add(cs.length() > 80 ? cs.substring(0, 80) : cs);
+                    }
+                }
+                turn.put("columns", cols);
+            }
+            Object rowCountObj = item.get("rowCount");
+            if (rowCountObj instanceof Number) {
+                turn.put("rowCount", ((Number) rowCountObj).intValue());
+            }
+            clean.add(turn);
+        }
+        return clean;
     }
 
     @PostMapping("/history")

@@ -58,6 +58,12 @@ public class DmlDryRunAndUndoTest {
     @Autowired
     private MockMvc mockMvc;
 
+    @Autowired
+    private com.example.database.repository.UserRepository userRepository;
+
+    @Autowired
+    private org.springframework.security.crypto.password.PasswordEncoder passwordEncoder;
+
     @MockBean
     private RedisMessageListenerContainer redisMessageListenerContainer;
 
@@ -68,6 +74,12 @@ public class DmlDryRunAndUndoTest {
 
     @Before
     public void setUpTargetDb() throws Exception {
+        if (userRepository.findByUsername("admin").isEmpty()) {
+            com.example.database.entity.User admin = new com.example.database.entity.User("admin", passwordEncoder.encode("admin123"));
+            admin.setCanModify(true);
+            admin.setRoles(new java.util.HashSet<>(java.util.Collections.singletonList(com.example.database.entity.ERole.ROLE_ADMIN)));
+            userRepository.save(admin);
+        }
         try (Connection conn = DriverManager.getConnection(TARGET_DB_URL);
              Statement st = conn.createStatement()) {
             st.execute("DROP TABLE IF EXISTS \"CUSTOMERS\"");

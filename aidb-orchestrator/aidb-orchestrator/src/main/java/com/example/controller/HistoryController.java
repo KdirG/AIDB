@@ -10,7 +10,6 @@ import java.util.List;
 
 @RestController
 @RequestMapping("/api/v1")
-@CrossOrigin(origins = "*") // Frontend'in (Next.js) erişebilmesi için şart
 public class HistoryController {
 
     @Autowired

@@ -1,7 +1,7 @@
 [English](README.md) | [Türkçe](README.tr.md)
 
 <p align="center">
-  <img src="aidb-frontend/frontend/frontend/public/logo.png" alt="AIDB Logo" width="110" />
+  <img src="aidb-frontend/public/logo.png" alt="AIDB Logo" width="110" />
 </p>
 
 # AIDB
@@ -104,10 +104,10 @@ flowchart TD
 
 | Path | Description |
 | :--- | :--- |
-| `aidb-frontend/frontend/frontend` | Next.js 16 + React 19 UI, Tailwind CSS, Plotly/Recharts visualizations, Playwright tests, and Tauri 2 desktop wrapper |
+| `aidb-frontend` | Next.js 16 + React 19 UI, Tailwind CSS, Plotly/Recharts visualizations, Playwright tests, and Tauri 2 desktop wrapper |
 | `aidb-orchestrator/aidb-orchestrator` | Java Spring Boot service handling JWT auth, RBAC, AES-256 storage, dialect strategies, SSE, Document API, and DML Dry-Run / Undo |
 | `aidb-intelligence/intelligence-service` | Python worker implementing Vanna RAG, AutoGen v0.4+ self-correction, `sqlglot` AST checks, Semantic Cache, MCP client, Document-to-DB, and Privacy Shield |
-| `infastracture` | Windows startup/stop scripts (`start-aidb-*.bat`, `stop-aidb.bat`), unified test runner (`run-tests.ps1`), and sample database schemas (`pagila`, `Chinook_Oracle.sql`) |
+| `infrastructure` | Windows startup/stop scripts (`start-aidb-*.bat`, `stop-aidb.bat`), unified test runner (`run-tests.ps1`), and sample database schemas (`pagila`, `Chinook_Oracle.sql`) |
 | `shared-docs` | Default sandboxed folder accessible to `/api/docs/*` and the Filesystem MCP server |
 | `docker-compose.yml` | Multi-container setup for Redis, Orchestrator, Intelligence Worker, and Frontend |
 | `.github/workflows/docker-publish.yml` | GitHub Actions matrix workflow publishing service images to GHCR |
@@ -259,11 +259,11 @@ docker compose up -d
 
 #### Windows Quick Start Scripts
 
-Helper scripts are located in `infastracture/`:
+Helper scripts are located in `infrastructure/`:
 
-- `infastracture/start-aidb-web.bat` — starts Ollama check, Redis, Java Orchestrator (`:8089`), Python Intelligence Worker, and Next.js Web UI (`:3000`).
-- `infastracture/start-aidb-desktop.bat` — starts backend services and launches the Tauri desktop window (`npx tauri dev`).
-- `infastracture/stop-aidb.bat` — stops running local AIDB services.
+- `infrastructure/start-aidb-web.bat` — starts Ollama check, Redis, Java Orchestrator (`:8089`), Python Intelligence Worker, and Next.js Web UI (`:3000`).
+- `infrastructure/start-aidb-desktop.bat` — starts backend services and launches the Tauri desktop window (`npx tauri dev`).
+- `infrastructure/stop-aidb.bat` — stops running local AIDB services.
 
 #### Manual Startup (Cross-Platform)
 
@@ -285,21 +285,14 @@ python worker.py
 3. **Frontend (`:3000`):**
 
 ```bash
-cd aidb-frontend/frontend/frontend
+cd aidb-frontend
 npm install
 npm run dev
 ```
 
-### Default Bootstrap Accounts
+### Initial Admin Setup (First Run)
 
-On first startup (`BasicApplication.java`), if the `users` table does not contain these accounts, the orchestrator creates two default users:
-
-| Username | Password | Role |
-| :--- | :--- | :--- |
-| `admin` | `admin123` | `ROLE_ADMIN` |
-| `kadir` | `kadir123` | `ROLE_USER` |
-
-Change or disable these credentials before exposing the service outside a local network.
+AIDB does not ship with hardcoded default passwords. On a fresh database (zero users), opening the login page automatically switches to the **Initial Admin Setup** screen (`POST /api/v1/auth/setup`), where you create your own `ROLE_ADMIN` username and password (minimum 8 characters). Once the first administrator exists, the setup endpoint is permanently locked (`403 Forbidden`).
 
 ---
 
@@ -312,7 +305,9 @@ Change or disable these credentials before exposing the service outside a local 
 | `ORCHESTRATOR_PORT` | `8089` | Port exposed by the Java orchestrator |
 | `FRONTEND_PORT` | `3000` | Port exposed by the Next.js frontend |
 | `NEXT_PUBLIC_API_URL` | `http://localhost:8089` | Orchestrator URL used by the browser/desktop client |
-| `AIDB_DB_ENCRYPTION_KEY` | `AIDB-System-AES256-Key-2026` | Secret key used by `CryptoConverter` for AES-256 encryption |
+| `AIDB_DB_ENCRYPTION_KEY` | *(required)* | Secret key used by `CryptoConverter` for AES-256 encryption |
+| `AIDB_JWT_SECRET` | *(required)* | Secret key (32+ chars) used by `JwtUtils` to sign JWT tokens |
+| `AIDB_ALLOWED_ORIGINS` | `http://localhost:3000,http://localhost:3001,tauri://localhost` | Centralized comma-separated CORS allowlist |
 | `AIDB_REDIS_EMBEDDED` | `true` (local) / `false` (Docker) | Toggles the embedded Redis sidecar inside the orchestrator |
 | `SPRING_REDIS_HOST` / `REDIS_HOST` | `localhost` / `redis` | Redis hostname for Java and Python services |
 | `SPRING_REDIS_PORT` / `REDIS_PORT` | `6379` | Redis port |
@@ -359,7 +354,7 @@ LLM providers (local Ollama, Gemini, OpenAI, Groq) are configured from the Admin
 Run the full suite on Windows using:
 
 ```powershell
-.\infastracture\run-tests.ps1
+.\infrastructure\run-tests.ps1
 ```
 
 Or run each layer independently:
@@ -374,7 +369,7 @@ cd aidb-orchestrator/aidb-orchestrator
 mvn test --no-transfer-progress
 
 # 3. Frontend TypeScript check and Playwright E2E tests
-cd aidb-frontend/frontend/frontend
+cd aidb-frontend
 npm run typecheck
 npm run test:e2e
 ```

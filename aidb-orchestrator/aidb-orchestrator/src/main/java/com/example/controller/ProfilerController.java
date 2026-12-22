@@ -8,7 +8,6 @@ import java.util.List;
 
 @RestController
 @RequestMapping("/api/v1/profiler")
-@CrossOrigin(origins = "*")
 public class ProfilerController {
 
     @Autowired

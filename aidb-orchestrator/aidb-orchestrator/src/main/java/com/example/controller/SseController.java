@@ -12,7 +12,6 @@ import java.util.concurrent.ConcurrentHashMap;
 
 @RestController
 @RequestMapping("/api/sse")
-@CrossOrigin(origins = "*") // Frontend erişimi için
 public class SseController {
 
     // requestId ile SseEmitter nesnelerini eşleştiriyoruz

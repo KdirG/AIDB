@@ -1,6 +1,10 @@
 package com.example.controller;
 
+import com.example.database.entity.ERole;
+import com.example.database.entity.User;
+import com.example.database.repository.UserRepository;
 import com.fasterxml.jackson.databind.JsonNode;
+import org.springframework.security.crypto.password.PasswordEncoder;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.Before;
 import org.junit.Test;
@@ -38,6 +42,12 @@ public class JwtAndSecurityIntegrationTest {
     @Autowired
     private MockMvc mockMvc;
 
+    @Autowired
+    private UserRepository userRepository;
+
+    @Autowired
+    private PasswordEncoder passwordEncoder;
+
     @MockBean
     private RedisMessageListenerContainer redisMessageListenerContainer;
 
@@ -51,6 +61,17 @@ public class JwtAndSecurityIntegrationTest {
         @SuppressWarnings("unchecked")
         ValueOperations<String, String> valueOps = mock(ValueOperations.class);
         when(stringRedisTemplate.opsForValue()).thenReturn(valueOps);
+        if (userRepository.findByUsername("admin").isEmpty()) {
+            User admin = new User("admin", passwordEncoder.encode("admin123"));
+            admin.setCanModify(true);
+            admin.setRoles(new java.util.HashSet<>(java.util.Collections.singletonList(ERole.ROLE_ADMIN)));
+            userRepository.save(admin);
+        }
+        if (userRepository.findByUsername("kadir").isEmpty()) {
+            User user = new User("kadir", passwordEncoder.encode("kadir123"));
+            user.setRoles(new java.util.HashSet<>(java.util.Collections.singletonList(ERole.ROLE_USER)));
+            userRepository.save(user);
+        }
     }
 
     private String loginAndGetToken(String username, String password) throws Exception {
@@ -70,6 +91,18 @@ public class JwtAndSecurityIntegrationTest {
     public void rejectsUnauthenticatedRequests() throws Exception {
         mockMvc.perform(get("/api/v1/history"))
                 .andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    public void firstRunSetupIsBlockedOnceUsersExist() throws Exception {
+        mockMvc.perform(get("/api/v1/auth/setup-status"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.needsSetup").value(false));
+
+        mockMvc.perform(post("/api/v1/auth/setup")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"username\":\"hacker\",\"password\":\"StrongPass123\"}"))
+                .andExpect(status().isForbidden());
     }
 
     @Test

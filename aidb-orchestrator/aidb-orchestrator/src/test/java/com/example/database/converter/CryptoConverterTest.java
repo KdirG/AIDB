@@ -8,7 +8,7 @@ public class CryptoConverterTest {
 
     @Test
     public void encryptsAndDecryptsConnectionUrl() {
-        CryptoConverter converter = new CryptoConverter();
+        CryptoConverter converter = new CryptoConverter("Unit-Test-AES256-Key-2026");
         String plain = "jdbc:sqlserver://localhost:1433;databaseName=Chinook;user=sa;password=SuperSecret!123;";
 
         String encrypted = converter.convertToDatabaseColumn(plain);
@@ -22,7 +22,7 @@ public class CryptoConverterTest {
 
     @Test
     public void preservesLegacyPlaintextRows() {
-        CryptoConverter converter = new CryptoConverter();
+        CryptoConverter converter = new CryptoConverter("Unit-Test-AES256-Key-2026");
         String legacy = "jdbc:sqlserver://localhost:1433;databaseName=LegacyDB;";
         assertEquals(legacy, converter.convertToEntityAttribute(legacy));
     }

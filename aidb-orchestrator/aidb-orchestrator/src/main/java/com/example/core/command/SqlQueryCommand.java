@@ -34,11 +34,14 @@ public class SqlQueryCommand extends BaseCommand {
     private java.util.Map<String, Object> rowData; // Geçmişi çekilecek satır verisi
     private String originalSql; // Satırın çekildiği orijinal sorgu
 
-    // ✨ ADMIN LLM MODEL SEÇİMİ (Sunucu tarafından enjekte edilir) ✨
+    // ADMIN LLM MODEL SECIMI (Sunucu tarafindan enjekte edilir)
     private String llmProvider = "ollama";
     private String llmModel = "qwen2.5-coder:latest";
     private String llmBaseUrl = "";
     private String llmApiKey = "";
+
+    // FOLLOW-UP SORGU BAGLAMI (Son turlarin kompakt ozeti: prompt, generatedSql, columns, rowCount)
+    private List<java.util.Map<String, Object>> conversationHistory = new ArrayList<>();
     // -------------------------------------------------------------
 
     public SqlQueryCommand() {
@@ -83,6 +86,10 @@ public class SqlQueryCommand extends BaseCommand {
     public void setLlmBaseUrl(String llmBaseUrl) { this.llmBaseUrl = llmBaseUrl; }
     public String getLlmApiKey() { return llmApiKey; }
     public void setLlmApiKey(String llmApiKey) { this.llmApiKey = llmApiKey; }
+    public List<java.util.Map<String, Object>> getConversationHistory() { return conversationHistory; }
+    public void setConversationHistory(List<java.util.Map<String, Object>> conversationHistory) {
+        this.conversationHistory = (conversationHistory != null) ? conversationHistory : new ArrayList<>();
+    }
 
     /**
      * Komut içindeki sorgunun doğrudan UPDATE veya DELETE DML ifadesi olup olmadığını kontrol eder.

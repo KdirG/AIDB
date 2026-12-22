@@ -20,7 +20,6 @@ import java.util.Map;
 
 @RestController
 @RequestMapping("/api/v1/db-storage")
-@CrossOrigin(origins = {"http://localhost:3000", "http://localhost:3001", "tauri://localhost"})
 public class DbStorageController {
 
     @Autowired

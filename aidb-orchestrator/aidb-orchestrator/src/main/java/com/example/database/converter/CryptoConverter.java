@@ -26,17 +26,41 @@ public class CryptoConverter implements AttributeConverter<String, String> {
 
     private static volatile byte[] staticKeyBytes;
 
-    @Value("${aidb.security.db-encryption-key:AIDB-System-AES256-Key-2026}")
+    @Value("${aidb.security.db-encryption-key:${AIDB_DB_ENCRYPTION_KEY:}}")
     private String configuredSecret;
+
+    public CryptoConverter() {}
+
+    public CryptoConverter(String explicitSecret) {
+        if (explicitSecret != null && !explicitSecret.trim().isEmpty()) {
+            staticKeyBytes = deriveKey(explicitSecret.trim());
+        }
+    }
 
     @PostConstruct
     public void init() {
-        staticKeyBytes = deriveKey(configuredSecret);
+        String candidate = configuredSecret;
+        if (candidate == null || candidate.trim().isEmpty()) {
+            candidate = System.getenv("AIDB_DB_ENCRYPTION_KEY");
+        }
+        if (candidate == null || candidate.trim().isEmpty()) {
+            throw new IllegalStateException(
+                    "AIDB_DB_ENCRYPTION_KEY is not configured. Set AIDB_DB_ENCRYPTION_KEY in environment or .env.local."
+            );
+        }
+        staticKeyBytes = deriveKey(candidate.trim());
     }
 
     private static byte[] getKeyBytes() {
         if (staticKeyBytes == null) {
-            staticKeyBytes = deriveKey("AIDB-System-AES256-Key-2026");
+            String envKey = System.getenv("AIDB_DB_ENCRYPTION_KEY");
+            if (envKey != null && !envKey.trim().isEmpty()) {
+                staticKeyBytes = deriveKey(envKey.trim());
+            } else {
+                throw new IllegalStateException(
+                        "CryptoConverter encryption key is not initialized. Set AIDB_DB_ENCRYPTION_KEY."
+                );
+            }
         }
         return staticKeyBytes;
     }
@@ -46,7 +70,7 @@ public class CryptoConverter implements AttributeConverter<String, String> {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             return digest.digest(secret.getBytes(StandardCharsets.UTF_8));
         } catch (Exception e) {
-            throw new IllegalStateException("AES anahtari turetilemedi", e);
+            throw new IllegalStateException("Failed to derive AES key", e);
         }
     }
 
@@ -70,7 +94,7 @@ public class CryptoConverter implements AttributeConverter<String, String> {
 
             return PREFIX + Base64.getEncoder().encodeToString(combined);
         } catch (Exception e) {
-            throw new IllegalStateException("Baglanti bilgisi sifrelenemedi", e);
+            throw new IllegalStateException("Failed to encrypt attribute", e);
         }
     }
 
@@ -93,7 +117,7 @@ public class CryptoConverter implements AttributeConverter<String, String> {
             byte[] decrypted = cipher.doFinal(ciphertext);
             return new String(decrypted, StandardCharsets.UTF_8);
         } catch (Exception e) {
-            throw new IllegalStateException("Baglanti bilgisi cozulemedi", e);
+            throw new IllegalStateException("Failed to decrypt attribute", e);
         }
     }
 }

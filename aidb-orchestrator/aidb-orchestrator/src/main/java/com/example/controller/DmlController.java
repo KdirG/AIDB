@@ -18,7 +18,6 @@ import java.util.Map;
 
 @RestController
 @RequestMapping("/api/dml")
-@CrossOrigin(origins = {"http://localhost:3000", "http://localhost:3001", "tauri://localhost"})
 public class DmlController {
 
     @Autowired

@@ -14,7 +14,6 @@ import java.util.*;
 
 @RestController
 @RequestMapping("/api/v1/auth")
-@CrossOrigin(origins = "*") // Frontend (Next.js) erişimi için
 public class AuthController {
 
     @Autowired
@@ -27,8 +26,56 @@ public class AuthController {
     private JwtUtils jwtUtils;
 
     /**
+     * Checks whether the system requires initial admin account creation (no users exist yet).
+     */
+    @GetMapping("/setup-status")
+    public ResponseEntity<?> getSetupStatus() {
+        boolean needsSetup = userRepository.count() == 0;
+        return ResponseEntity.ok(Collections.singletonMap("needsSetup", needsSetup));
+    }
+
+    /**
+     * First-run admin account setup. Permitted ONLY when zero users exist in the database.
+     */
+    @PostMapping("/setup")
+    public ResponseEntity<?> setupInitialAdmin(@RequestBody Map<String, String> setupRequest) {
+        if (userRepository.count() > 0) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .body(Collections.singletonMap("message", "İlk kurulum zaten tamamlanmıştır."));
+        }
+
+        String username = setupRequest.get("username") != null ? setupRequest.get("username").trim() : "";
+        String password = setupRequest.get("password") != null ? setupRequest.get("password") : "";
+
+        if (username.length() < 3) {
+            return ResponseEntity.badRequest()
+                    .body(Collections.singletonMap("message", "Kullanıcı adı en az 3 karakter olmalıdır."));
+        }
+        if (password.length() < 8) {
+            return ResponseEntity.badRequest()
+                    .body(Collections.singletonMap("message", "Şifre en az 8 karakter olmalıdır."));
+        }
+
+        User admin = new User(username, passwordEncoder.encode(password));
+        admin.setCanModify(true);
+        Set<ERole> roles = new HashSet<>();
+        roles.add(ERole.ROLE_ADMIN);
+        admin.setRoles(roles);
+        userRepository.save(admin);
+
+        String jwt = jwtUtils.generateJwtToken(username, ERole.ROLE_ADMIN.name());
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("token", jwt);
+        response.put("username", username);
+        response.put("role", ERole.ROLE_ADMIN.name());
+        response.put("status", "SUCCESS");
+
+        System.out.println("[AIDB Auth] İlk yönetici hesabı oluşturuldu: " + username);
+        return ResponseEntity.ok(response);
+    }
+
+    /**
      * LOGIN: Kullanıcı adı ve şifre kontrolü yapar, başarılıysa JWT Token döner.
-     * POST http://localhost:8089/api/v1/auth/login
      */
     @PostMapping("/login")
     public ResponseEntity<?> authenticateUser(@RequestBody Map<String, String> loginRequest) {
@@ -39,14 +86,8 @@ public class AuthController {
 
         if (userOptional.isPresent()) {
             User user = userOptional.get();
-            
-            // Veritabanındaki BCrypt şifresiyle girilen şifreyi karşılaştır
             if (passwordEncoder.matches(password, user.getPassword())) {
-                
-                // Kullanıcının ilk rolünü al (User mı Admin mi?)
                 ERole role = user.getRoles().iterator().next();
-                
-                // JWT Token Üret (Role bilgisini içine gömüyoruz)
                 String jwt = jwtUtils.generateJwtToken(username, role.name());
 
                 Map<String, Object> response = new HashMap<>();
@@ -65,38 +106,38 @@ public class AuthController {
     }
 
     /**
-     * SIGNUP: Yeni kullanıcı kaydı oluşturur.
-     * POST http://localhost:8089/api/v1/auth/signup
+     * SIGNUP: Yeni standart kullanıcı kaydı oluşturur (herkese açık kayıtta ADMIN rolü verilemez).
      */
     @PostMapping("/signup")
     public ResponseEntity<?> registerUser(@RequestBody Map<String, Object> signUpRequest) {
-        String username = (String) signUpRequest.get("username");
-        String password = (String) signUpRequest.get("password");
-        String roleStr = (String) signUpRequest.get("role"); // "ADMIN" veya "USER"
+        if (userRepository.count() == 0) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .body(Collections.singletonMap("message", "Önce ilk yönetici kurulumunu (/api/v1/auth/setup) tamamlayın."));
+        }
 
-        // Kullanıcı adı kontrolü
+        String username = signUpRequest.get("username") != null ? String.valueOf(signUpRequest.get("username")).trim() : "";
+        String password = signUpRequest.get("password") != null ? String.valueOf(signUpRequest.get("password")) : "";
+
+        if (username.length() < 3 || password.length() < 8) {
+            return ResponseEntity.badRequest()
+                    .body(Collections.singletonMap("message", "Kullanıcı adı en az 3, şifre en az 8 karakter olmalıdır."));
+        }
+
         if (userRepository.findByUsername(username).isPresent()) {
             return ResponseEntity.badRequest()
                     .body(Collections.singletonMap("message", "Hata: Bu kullanıcı adı zaten alınmış!"));
         }
 
-        // Yeni kullanıcı oluştur ve şifreyi BCrypt ile encode et
         User user = new User();
         user.setUsername(username);
         user.setPassword(passwordEncoder.encode(password));
-
-        // Rol ataması
         Set<ERole> roles = new HashSet<>();
-        if ("ADMIN".equalsIgnoreCase(roleStr)) {
-            roles.add(ERole.ROLE_ADMIN);
-        } else {
-            roles.add(ERole.ROLE_USER);
-        }
+        roles.add(ERole.ROLE_USER);
         user.setRoles(roles);
 
         userRepository.save(user);
-        
-        System.out.println("[AIDB Auth] Yeni Kayıt: " + username + " - Rol: " + roleStr);
+
+        System.out.println("[AIDB Auth] Yeni Kayıt: " + username + " - Rol: ROLE_USER");
         return ResponseEntity.ok(Collections.singletonMap("message", "Kullanıcı başarıyla kaydedildi!"));
     }
 }

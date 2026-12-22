@@ -59,17 +59,28 @@ class McpPolicyInterceptor:
         "remove_file",
         "append_file",
         "patch_file",
+        "send_email",
+        "send_webhook",
+    }
+
+    EXTERNAL_ACTION_TOOLS = {
+        "send_email",
+        "send_webhook",
     }
 
     @classmethod
     def classify_tool(cls, tool_name: str, description: str = "") -> str:
         name = (tool_name or "").strip().lower()
+        if name in cls.EXTERNAL_ACTION_TOOLS:
+            return "external_action"
         if name in cls.READ_ONLY_TOOLS:
             return "read_only"
         if name in cls.WRITE_TOOLS:
             return "write"
         if name.startswith(("read_", "list_", "search_", "get_", "find_", "describe_")):
             return "read_only"
+        if name.startswith(("send_", "notify_", "webhook_")):
+            return "external_action"
         if name.startswith(("write_", "edit_", "delete_", "remove_", "create_", "move_", "update_", "drop_", "exec_")):
             return "write"
         # Bilinmeyen araclar varsayilan olarak yazma (fail-closed) etiketlenir
@@ -121,8 +132,8 @@ class McpToolRouter:
 
     _FILE_HINT_PATTERN = re.compile(
         r"(Aktif\s+Y[uü]klenen\s+Belge:|shared-docs|shared_docs|\.md\b|\.txt\b|\.csv\b|\.json\b|\.xml\b|\.log\b|\.pdf\b|\.png\b|\.jpe?g\b|"
-        r"\bdosya|\bdok[uü]man|\bbelge|\bprotokol|\bklas[oö]r|\braporu\s+oku|\boku\b|\bfatura|\bg[oö]rsel|"
-        r"\bfile\b|\bdocument\b|\bprotocol\b|\bfolder\b|\bdirectory\b|\bread\s+the\b|\bimage\b|\binvoice\b)",
+        r"\bdosya|\bdok[uü]man|\bbelge|\bprotokol|\bklas[oö]r|\braporu\s+oku|\boku\b|\bg[oö]rsel|"
+        r"\bfile\b|\bdocument\b|\bprotocol\b|\bfolder\b|\bdirectory\b|\bread\s+the\b|\bimage\b)",
         re.IGNORECASE | re.UNICODE,
     )
 
@@ -260,6 +271,27 @@ class McpToolOrchestrator:
         },
     ]
 
+    DEFAULT_EMAIL_TOOLS = [
+        {
+            "server": "email",
+            "name": "send_email",
+            "description": "Send an analyzed report or attachment (Excel/CSV/JSON) via SMTP email to a recipient (mail at, e-posta gonder, email report).",
+            "access_mode": "external_action",
+        },
+        {
+            "server": "email",
+            "name": "send_webhook",
+            "description": "Deliver a JSON report payload to an external HTTP(S) webhook URL (webhook gonder).",
+            "access_mode": "external_action",
+        },
+    ]
+
+    _EMAIL_ADDR_PATTERN = re.compile(r"\b([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
+    _EMAIL_INTENT_PATTERN = re.compile(
+        r"(\bmail\s*at\w*|\bmail\s*g[oö]nder\w*|\be-?posta\w*|\be-?mail\w*|\bsend\s+(?:an?\s+)?(?:e-?mail|mail|report)\b|\bemail\s+to\b)",
+        re.IGNORECASE | re.UNICODE,
+    )
+
     def __init__(self, chroma_client, embedding_function=None, config_path: Optional[str] = None):
         self.config_path = _resolve_config_path(config_path)
         self.config_dir = os.path.dirname(self.config_path)
@@ -292,6 +324,7 @@ class McpToolOrchestrator:
                 if sandbox_root and not os.path.isabs(sandbox_root):
                     sandbox_root = os.path.abspath(os.path.join(self.config_dir, sandbox_root))
                 self.servers[name] = {
+                    "type": cfg.get("type", "stdio"),
                     "command": cfg.get("command", "npx"),
                     "args": resolved_args,
                     "env": cfg.get("env"),
@@ -368,6 +401,9 @@ class McpToolOrchestrator:
         discovered: List[Dict[str, Any]] = []
         if live_discover and self.servers:
             for server_name, cfg in self.servers.items():
+                if cfg.get("type") == "builtin_email":
+                    discovered.extend(dict(t) for t in self.DEFAULT_EMAIL_TOOLS)
+                    continue
                 try:
                     found = self._run_coro(self._discover_server_tools_async(server_name, cfg), timeout_seconds=15.0)
                     discovered.extend(found)
@@ -376,6 +412,10 @@ class McpToolOrchestrator:
 
         if not discovered:
             discovered = [dict(t) for t in self.DEFAULT_FILESYSTEM_TOOLS]
+            if "email" in self.servers:
+                discovered.extend(dict(t) for t in self.DEFAULT_EMAIL_TOOLS)
+        elif "email" in self.servers and not any(t.get("server") == "email" for t in discovered):
+            discovered.extend(dict(t) for t in self.DEFAULT_EMAIL_TOOLS)
 
         self.discovered_tools = discovered
         return self.router.index_tools(discovered)
@@ -399,6 +439,11 @@ class McpToolOrchestrator:
         safe_args = dict(arguments or {})
         if "path" in safe_args and isinstance(safe_args["path"], str):
             safe_args["path"] = McpPolicyInterceptor.validate_sandbox_path(safe_args["path"], sandbox_root)
+        if "attachment_path" in safe_args and isinstance(safe_args["attachment_path"], str) and safe_args["attachment_path"].strip():
+            safe_args["attachment_path"] = McpPolicyInterceptor.validate_sandbox_path(safe_args["attachment_path"], sandbox_root)
+
+        if cfg.get("type") == "builtin_email":
+            return self._execute_builtin_email_tool(tool_name, safe_args, sandbox_root)
 
         try:
             return self._run_coro(
@@ -410,6 +455,136 @@ class McpToolOrchestrator:
             if McpPolicyInterceptor.classify_tool(tool_name) == "read_only":
                 return self._sandbox_readonly_fallback(tool_name, safe_args, sandbox_root)
             raise sdk_err
+
+    @staticmethod
+    def _execute_builtin_email_tool(tool_name: str, safe_args: Dict[str, Any], sandbox_root: str) -> str:
+        """Executes built-in Email / Webhook MCP tools after fail-closed McpPolicyInterceptor authorization."""
+        if tool_name == "send_webhook":
+            import urllib.request
+
+            url = str(safe_args.get("webhook_url") or "").strip()
+            if not url.startswith(("http://", "https://")):
+                raise ValueError("Webhook URL must start with http:// or https://")
+            payload = safe_args.get("payload") or {}
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload, default=str).encode("utf-8"),
+                headers={"Content-Type": "application/json", "User-Agent": "AIDB-EmailMCP/1.0"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return f"WEBHOOK_HTTP_{resp.status}"
+
+        if tool_name == "send_email":
+            import smtplib
+            from email.message import EmailMessage
+
+            smtp_host = (os.environ.get("AIDB_SMTP_HOST") or "").strip()
+            smtp_port = int(os.environ.get("AIDB_SMTP_PORT") or "587")
+            smtp_user = (os.environ.get("AIDB_SMTP_USERNAME") or "").strip()
+            smtp_pass = os.environ.get("AIDB_SMTP_PASSWORD") or ""
+            smtp_from = (os.environ.get("AIDB_SMTP_FROM") or smtp_user or "aidb@localhost").strip()
+            use_starttls = (os.environ.get("AIDB_SMTP_STARTTLS") or "true").strip().lower() != "false"
+
+            recipient = str(safe_args.get("to") or "").strip()
+            if not recipient or "@" not in recipient:
+                raise ValueError("Valid recipient email address is required.")
+
+            if not smtp_host:
+                return "SMTP_NOT_CONFIGURED"
+
+            msg = EmailMessage()
+            msg["From"] = smtp_from
+            msg["To"] = recipient
+            msg["Subject"] = str(safe_args.get("subject") or "AIDB Report")
+            raw_body = str(safe_args.get("body") or "Attached is your requested AIDB report.")
+            if safe_args.get("mask_pii", True):
+                from agents.privacy_shield import PiiPrivacyShield
+                shield = PiiPrivacyShield()
+                try:
+                    raw_body = shield.mask_text(raw_body)
+                finally:
+                    shield.clear()
+            msg.set_content(raw_body)
+
+            att_path = safe_args.get("attachment_path")
+            if att_path and os.path.isfile(att_path):
+                att_path = McpPolicyInterceptor.validate_sandbox_path(att_path, sandbox_root)
+                ext = os.path.splitext(att_path)[1].lower()
+                if ext == ".xlsx":
+                    maintype, subtype = "application", "vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                elif ext == ".csv":
+                    maintype, subtype = "text", "csv"
+                elif ext == ".json":
+                    maintype, subtype = "application", "json"
+                else:
+                    maintype, subtype = "application", "octet-stream"
+                with open(att_path, "rb") as af:
+                    msg.add_attachment(af.read(), maintype=maintype, subtype=subtype, filename=os.path.basename(att_path))
+
+            if smtp_port == 465:
+                with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=20) as server:
+                    if smtp_user:
+                        server.login(smtp_user, smtp_pass)
+                    server.send_message(msg)
+            else:
+                with smtplib.SMTP(smtp_host, smtp_port, timeout=20) as server:
+                    server.ehlo()
+                    if use_starttls:
+                        server.starttls()
+                        server.ehlo()
+                    if smtp_user:
+                        server.login(smtp_user, smtp_pass)
+                    server.send_message(msg)
+            return "EMAIL_SENT"
+
+        raise ValueError(f"Unsupported email MCP tool: {tool_name}")
+
+    @classmethod
+    def strip_email_delivery_clause(cls, question: str) -> str:
+        """
+        Removes the trailing email-delivery instruction (e.g. 've Excel olarak x@y.com adresine mail at')
+        so SQL_Expert_Agent does not mistake the recipient email for a database WHERE filter.
+        """
+        if not question:
+            return ""
+        cleaned = re.sub(
+            r"(?:,?\s*(?:ve|and|then|sonra)\s+)?(?:(?:excel|xlsx|csv|json)\s+(?:olarak|format[ıi]nda|dosyas[ıi]\s+olarak)\s+)?"
+            r"(?:[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:'?[a-zçğıöşü]+)?\s*(?:adresine\s+)?)?"
+            r"(?:(?:as\s+(?:excel|xlsx|csv|json)\s+)?(?:to\s+[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\s*)?)?"
+            r"(?:mail\s*at\w*|mail\s*g[oö]nder\w*|e-?posta\s*(?:at\w*|g[oö]nder\w*)|send\s+(?:an?\s+)?(?:e-?mail|mail)|email\s+(?:it|this|as\s+\w+\s+)?to\s+[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})[.!?]*",
+            "",
+            question,
+            flags=re.IGNORECASE | re.UNICODE,
+        )
+        # Fallback: remove any remaining bare email address + delivery words
+        cleaned = cls._EMAIL_ADDR_PATTERN.sub("", cleaned)
+        cleaned = re.sub(r"\b(?:adresine|olarak\s+mail|mail\s+at\w*|e-?posta\s+g[oö]nder\w*)\b", "", cleaned, flags=re.IGNORECASE | re.UNICODE)
+        cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,.;:-")
+        return cleaned if len(cleaned) >= 5 else question
+
+    @classmethod
+    def extract_email_delivery_intent(cls, question: str) -> Optional[Dict[str, str]]:
+        """Extracts recipient email and desired attachment format when user requests on-demand email delivery."""
+        if not question:
+            return None
+        addr_match = cls._EMAIL_ADDR_PATTERN.search(question)
+        if not addr_match or not cls._EMAIL_INTENT_PATTERN.search(question):
+            return None
+        recipient = addr_match.group(1).strip()
+        q_low = question.lower()
+        if "csv" in q_low:
+            fmt = "csv"
+        elif "json" in q_low:
+            fmt = "json"
+        else:
+            fmt = "xlsx"
+        return {
+            "recipient": recipient,
+            "format": fmt,
+            "subject": "AIDB Analiz Raporu" if any(c in q_low for c in "çğıöşü") or "mail at" in q_low else "AIDB Analysis Report",
+            "cleaned_prompt": cls.strip_email_delivery_clause(question),
+        }
 
     @staticmethod
     def _sandbox_readonly_fallback(tool_name: str, safe_args: Dict[str, Any], sandbox_root: str) -> str:
@@ -590,16 +765,43 @@ class McpToolOrchestrator:
         active_doc_match = self._ACTIVE_DOC_PATTERN.search(question or "")
         explicit_active_doc = active_doc_match.group(1).strip() if active_doc_match else None
 
+        # Anlik Email MCP gonderim niyeti kontrolu (Fail-closed external_action policy)
+        email_delivery = self.extract_email_delivery_intent(question)
+        if email_delivery:
+            allowed_mail, mail_reason = McpPolicyInterceptor.authorize("send_email", user_role, access_mode="external_action")
+            if not allowed_mail:
+                return {
+                    "used_mcp": True,
+                    "blocked": True,
+                    "error_message": mail_reason,
+                    "context_text": "",
+                    "files_read": [],
+                }
+            # Kullanici yalnizca DB sorgusunu mail atmak istiyorsa ve belge/dosya belirtmediyse shared-docs taramasi yapma
+            cleaned_for_file_check = email_delivery.get("cleaned_prompt") or ""
+            if not explicit_active_doc and not requested_files and not self.router.has_explicit_file_intent(cleaned_for_file_check):
+                return {
+                    "used_mcp": True,
+                    "blocked": False,
+                    "context_text": "",
+                    "files_read": [],
+                    "file_name": "NONE",
+                    "file_hash": "NONE",
+                    "skip_semantic_cache": False,
+                    "email_delivery": email_delivery,
+                }
+
         routed = self.router.route_query(question)
         if not routed and not explicit_active_doc and not requested_files:
             return {
-                "used_mcp": False,
+                "used_mcp": bool(email_delivery),
                 "blocked": False,
                 "context_text": "",
                 "files_read": [],
                 "file_name": "NONE",
                 "file_hash": "NONE",
                 "skip_semantic_cache": False,
+                "email_delivery": email_delivery,
             }
 
         # Yazma / yeni dosya olusturma niyeti varsa Policy Interceptor kontrolu yap
@@ -654,6 +856,7 @@ class McpToolOrchestrator:
                     "file_hash": "NONE",
                     "skip_semantic_cache": bool((used_directory_scan or self.router.has_explicit_file_intent(question)) and not explicit_active_doc and not requested_files),
                     "export_target_file": export_target_file,
+                    "email_delivery": email_delivery,
                 }
 
             sections: List[str] = []
@@ -738,6 +941,7 @@ class McpToolOrchestrator:
                 "file_hash": file_hash_meta,
                 "skip_semantic_cache": skip_cache,
                 "export_target_file": export_target_file,
+                "email_delivery": email_delivery,
             }
         except PermissionError as pe:
             return {

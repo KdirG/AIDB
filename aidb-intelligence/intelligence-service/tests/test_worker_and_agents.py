@@ -1660,6 +1660,136 @@ class TestWorkerCoreLogic(unittest.TestCase):
         self.assertEqual(len(plan["operations"][1]["records"]), 1)
         self.assertEqual(plan["operations"][1]["records"][0]["TITLE"], "Anatolian Waves")
 
+    def test_followup_resolver_gate_rewrite_and_suggestions(self):
+        import pandas as pd
+        from unittest.mock import patch
+        from agents.followup_resolver import (
+            sanitize_history,
+            is_likely_followup,
+            rewrite_followup_query,
+            build_followup_suggestions,
+        )
+
+        # 1. sanitize_history keeps at most 3 compact turns and strips extra row data
+        raw_hist = [
+            {"prompt": f"q{i}", "generatedSql": f"SELECT {i}", "columns": ["A", "B"], "rowCount": i, "resultData": [{"A": 1}]}
+            for i in range(6)
+        ]
+        clean_hist = sanitize_history(raw_hist, max_turns=3)
+        self.assertEqual(len(clean_hist), 3)
+        self.assertEqual([t["prompt"] for t in clean_hist], ["q3", "q4", "q5"])
+        self.assertNotIn("resultData", clean_hist[0])
+
+        # 2. Fast gate ignores standalone questions and empty history
+        sample_hist = [{
+            "prompt": "Fransa'daki müşterileri listele",
+            "generatedSql": "SELECT CUSTOMERID, FIRSTNAME, COUNTRY FROM CUSTOMER WHERE COUNTRY = 'France'",
+            "columns": ["CUSTOMERID", "FIRSTNAME", "COUNTRY"],
+            "rowCount": 5,
+        }]
+        self.assertFalse(is_likely_followup("Bunların ilk 5'ini getir", []))
+        self.assertFalse(is_likely_followup("Tüm sanatçıların albüm sayısını ve toplam gelirini getir", sample_hist))
+        self.assertTrue(is_likely_followup("Bunların içinden 2025'te fatura kesilenleri sırala", sample_hist))
+        self.assertTrue(is_likely_followup("Show only the top 5 of those", sample_hist))
+
+        # 3. LLM rewrite preserves document tags and extracts previous_sql
+        with patch("agents.llm_factory.generate_fast_completion", return_value="Fransa'daki müşteriler arasında 2025 yılında faturası bulunanları listele"):
+            res = rewrite_followup_query(
+                "[Aktif Yüklenen Belge: rapor.csv]\nBunların içinden 2025'te fatura kesilenleri getir",
+                sample_hist,
+                llm_config={"provider": "ollama", "model": "qwen2.5-coder:latest"},
+                language="tr",
+            )
+        self.assertTrue(res["is_followup"])
+        self.assertIn("[Aktif Yüklenen Belge: rapor.csv]", res["standalone_prompt"])
+        self.assertIn("Fransa'daki müşteriler", res["standalone_prompt"])
+        self.assertIn("WHERE COUNTRY = 'France'", res["previous_sql"])
+
+        # 4. Graceful deterministic fallback if LLM raises
+        with patch("agents.llm_factory.generate_fast_completion", side_effect=RuntimeError("offline")):
+            res_fb = rewrite_followup_query("Sadece ilk 3", sample_hist, language="tr")
+        self.assertTrue(res_fb["is_followup"])
+        self.assertIn("Fransa'daki müşterileri listele", res_fb["standalone_prompt"])
+        self.assertIn("Sadece ilk 3", res_fb["standalone_prompt"])
+
+        # 5. Deterministic follow-up suggestion chips (TR and EN)
+        df = pd.DataFrame({
+            "CUSTOMERID": [1, 2, 3, 4, 5, 6],
+            "COUNTRY": ["France", "France", "Germany", "Germany", "USA", "USA"],
+            "TOTAL": [10.5, 25.0, 15.0, 42.0, 8.0, 30.0],
+        })
+        tr_chips = build_followup_suggestions(df, "SELECT CUSTOMERID, COUNTRY, TOTAL FROM INVOICE", language="tr")
+        en_chips = build_followup_suggestions(df, "SELECT CUSTOMERID, COUNTRY, TOTAL FROM INVOICE", language="en")
+        self.assertGreaterEqual(len(tr_chips), 2)
+        self.assertGreaterEqual(len(en_chips), 2)
+        self.assertIn("TOTAL", tr_chips[0]["label"])
+        self.assertIn("COUNTRY", tr_chips[1]["label"])
+        self.assertIn("TOTAL", en_chips[0]["label"])
+
+    def test_email_mcp_policy_fail_closed_and_intent_extraction(self):
+        import os
+        import tempfile
+        import chromadb
+        from agents.mcp_orchestrator import McpToolOrchestrator, McpPolicyInterceptor
+
+        # 1. Fail-closed policy: send_email & send_webhook are external_action tools (blocked for ROLE_USER, allowed for ROLE_ADMIN)
+        self.assertEqual(McpPolicyInterceptor.classify_tool("send_email"), "external_action")
+        self.assertEqual(McpPolicyInterceptor.classify_tool("send_webhook"), "external_action")
+        allowed_user, _ = McpPolicyInterceptor.authorize("send_email", "ROLE_USER")
+        allowed_admin, _ = McpPolicyInterceptor.authorize("send_email", "ROLE_ADMIN")
+        self.assertFalse(allowed_user)
+        self.assertTrue(allowed_admin)
+
+        # 2. Intent extraction for Turkish and English on-demand email commands
+        intent_tr = McpToolOrchestrator.extract_email_delivery_intent(
+            "Geçen ayın satışlarını analiz et ve Excel olarak ahmet@sirket.com'a mail at"
+        )
+        self.assertIsNotNone(intent_tr)
+        self.assertEqual(intent_tr["recipient"], "ahmet@sirket.com")
+        self.assertEqual(intent_tr["format"], "xlsx")
+
+        intent_en = McpToolOrchestrator.extract_email_delivery_intent(
+            "Analyze sales and email as CSV to finance@corp.io"
+        )
+        self.assertIsNotNone(intent_en)
+        self.assertEqual(intent_en["recipient"], "finance@corp.io")
+        self.assertEqual(intent_en["format"], "csv")
+
+        self.assertIsNone(McpToolOrchestrator.extract_email_delivery_intent("Fransa'daki müşterileri listele"))
+
+        # 3. End-to-end McpToolOrchestrator policy check + built-in email tool call (SMTP unset -> SMTP_NOT_CONFIGURED)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
+            chroma_client = chromadb.PersistentClient(path=os.path.join(tmpdir, "chroma"))
+            orch = McpToolOrchestrator(chroma_client=chroma_client)
+            orch.initialize(live_discover=False)
+            self.assertIn("email", orch.servers)
+
+            blocked_res = orch.process_hybrid_context(
+                "Satışları Excel olarak ahmet@sirket.com adresine mail at",
+                user_role="ROLE_USER",
+            )
+            self.assertTrue(blocked_res["blocked"])
+
+            allowed_res = orch.process_hybrid_context(
+                "Satışları Excel olarak ahmet@sirket.com adresine mail at",
+                user_role="ROLE_ADMIN",
+            )
+            self.assertFalse(allowed_res["blocked"])
+            self.assertEqual(allowed_res["email_delivery"]["recipient"], "ahmet@sirket.com")
+
+            old_host = os.environ.pop("AIDB_SMTP_HOST", None)
+            try:
+                status = orch.call_tool(
+                    "email",
+                    "send_email",
+                    {"to": "ahmet@sirket.com", "subject": "Test", "body": "Body"},
+                    user_role="ROLE_ADMIN",
+                )
+                self.assertEqual(status, "SMTP_NOT_CONFIGURED")
+            finally:
+                if old_host is not None:
+                    os.environ["AIDB_SMTP_HOST"] = old_host
+
 
 if __name__ == "__main__":
     unittest.main()

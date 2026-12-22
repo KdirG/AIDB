@@ -33,8 +33,8 @@ jobs:
             dockerfile: ./aidb-intelligence/intelligence-service/Dockerfile
             build_args: ""
           - service: aidb-frontend
-            context: ./aidb-frontend/frontend/frontend
-            dockerfile: ./aidb-frontend/frontend/frontend/Dockerfile
+            context: ./aidb-frontend
+            dockerfile: ./aidb-frontend/Dockerfile
             build_args: "NEXT_PUBLIC_API_URL=${{ vars.NEXT_PUBLIC_API_URL || 'http://localhost:8089' }}"
 
     steps:

@@ -1,7 +1,12 @@
 package com.example.controller;
 
+import com.example.database.entity.ERole;
+import com.example.database.entity.User;
+import com.example.database.repository.UserRepository;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.Before;
 import org.junit.Test;
+import org.springframework.security.crypto.password.PasswordEncoder;
 import org.junit.runner.RunWith;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
@@ -33,6 +38,21 @@ public class DocumentControllerTest {
 
     @Autowired
     private MockMvc mockMvc;
+
+    @Autowired
+    private UserRepository userRepository;
+
+    @Autowired
+    private PasswordEncoder passwordEncoder;
+
+    @Before
+    public void ensureTestUser() {
+        if (userRepository.findByUsername("kadir").isEmpty()) {
+            User u = new User("kadir", passwordEncoder.encode("kadir123"));
+            u.setRoles(new java.util.HashSet<>(java.util.Collections.singletonList(ERole.ROLE_USER)));
+            userRepository.save(u);
+        }
+    }
 
     @MockBean
     private RedisMessageListenerContainer redisMessageListenerContainer;
