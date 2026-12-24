@@ -110,6 +110,184 @@ class TestWorkerCoreLogic(unittest.TestCase):
             worker.handle_request({"data": '{"type":"QUERY","requestId":"req-skip-1","rawPrompt":"test"}'})
             mock_pub.assert_not_called()
 
+    def test_handle_request_turkish_uses_translator_lock(self):
+        self.assertTrue(hasattr(worker, "translator_lock"))
+        eng = create_engine("sqlite:///:memory:")
+        with eng.begin() as conn:
+            conn.execute(text("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)"))
+            conn.execute(text("INSERT INTO users (id, name) VALUES (1, 'Ada')"))
+
+        published = []
+        payload = {
+            "type": "QUERY",
+            "requestId": "req-tr-lock-1",
+            "rawPrompt": "Tum kullanicilari listele",
+            "language": "tr",
+            "needsRefinement": False,
+            "connectionUrl": "",
+            "dbId": 999,
+        }
+        with patch.object(worker, "build_conn_str", return_value=""), \
+             patch.object(worker.vanna, "engine", eng), \
+             patch.object(worker.mcp_orchestrator, "process_hybrid_context", return_value={"blocked": False}), \
+             patch.object(worker.semantic_cache, "get_cached_sql", return_value=None), \
+             patch.object(worker.semantic_cache, "save_to_cache"), \
+             patch.object(worker.translator, "process", return_value={"englishPrompt": "List all users"}) as mock_tr, \
+             patch.object(worker.refiner, "process", return_value={"status": "OK", "generatedSql": "SELECT * FROM users"}), \
+             patch.object(worker.r, "publish", side_effect=lambda _ch, msg: published.append(msg)):
+            import json as _json
+            worker.handle_request({"data": _json.dumps(payload)})
+
+        mock_tr.assert_called_once()
+        self.assertEqual(len(published), 1)
+        resp = _json.loads(published[0])
+        self.assertEqual(resp["status"], "SUCCESS")
+        self.assertEqual(resp["errorMessage"], "")
+        self.assertEqual(len(resp["resultData"]), 1)
+
+    def test_schema_meta_includes_required_not_null_and_preserves_schema_graph(self):
+        from agents.verification.schema_graph import SchemaGraph
+
+        eng = create_engine("sqlite:///:memory:")
+        with eng.begin() as conn:
+            conn.execute(text("""
+                CREATE TABLE hr_org_unit (
+                    id INTEGER PRIMARY KEY,
+                    code VARCHAR(50) NOT NULL,
+                    name VARCHAR(100) NOT NULL,
+                    amount NUMERIC NOT NULL,
+                    quantity INTEGER NOT NULL,
+                    status VARCHAR(20) NOT NULL DEFAULT 'Active',
+                    notes TEXT
+                )
+            """))
+
+        cache_key = "sqlite://test_required_not_null"
+        worker.SCHEMA_CACHE.pop(cache_key, None)
+
+        schema = worker.get_schema_meta(eng, user_query="hr_org_unit", db_url=cache_key)
+        self.assertIn("Table [hr_org_unit] (PK: id) Columns:", schema)
+        self.assertIn("| Required: [code:varchar, name:varchar, amount:numeric, quantity:int]", schema)
+        self.assertNotIn("status:", schema)
+        self.assertNotIn("notes:", schema)
+
+        # Ensure SchemaGraph still parses column names cleanly without type suffixes
+        sg = SchemaGraph(schema)
+        self.assertIn("AMOUNT", sg.tables.get("HR_ORG_UNIT", set()))
+        self.assertIn("CODE", sg.tables.get("HR_ORG_UNIT", set()))
+
+    def test_insert_non_locking_validation_catches_not_null_and_pk_collision(self):
+        from agents.autogen_refiner import DatabaseExecutorAgent
+
+        eng = create_engine("sqlite:///:memory:")
+        with eng.begin() as conn:
+            conn.execute(text("""
+                CREATE TABLE mfg_plant (
+                    id INTEGER PRIMARY KEY,
+                    code VARCHAR(50) NOT NULL,
+                    name VARCHAR(100) NOT NULL,
+                    amount NUMERIC NOT NULL,
+                    is_active BOOLEAN NOT NULL DEFAULT 1
+                )
+            """))
+            conn.execute(text("INSERT INTO mfg_plant (id, code, name, amount) VALUES (1, 'P0', 'Existing', 100.0)"))
+
+        agent = DatabaseExecutorAgent("DatabaseExecutorAgent", engine=eng, dialect="postgresql")
+
+        with eng.connect() as conn:
+            # 1) Missing required NOT NULL column ('amount')
+            res_missing = agent._validate_dml_non_locking(
+                conn,
+                'INSERT INTO "mfg_plant" ("id", "code", "name") VALUES (2, \'P1\', \'Plant 1\')',
+            )
+            self.assertTrue(res_missing.startswith("DATABASE_ERROR"), res_missing)
+            self.assertIn("amount", res_missing)
+
+            # 2) Explicit NULL for NOT NULL column
+            res_null = agent._validate_dml_non_locking(
+                conn,
+                'INSERT INTO "mfg_plant" ("id", "code", "name", "amount") VALUES (2, \'P1\', \'Plant 1\', NULL)',
+            )
+            self.assertTrue(res_null.startswith("DATABASE_ERROR"), res_null)
+            self.assertIn("NULL", res_null)
+
+            # 3) Existing PK collision (id = 1)
+            res_pk = agent._validate_dml_non_locking(
+                conn,
+                'INSERT INTO "mfg_plant" ("id", "code", "name", "amount") VALUES (1, \'P1\', \'Plant 1\', 250.5)',
+            )
+            self.assertTrue(res_pk.startswith("DATABASE_ERROR"), res_pk)
+            self.assertIn("Primary key collision", res_pk)
+
+            # 4) Valid INSERT passes non-locking validation
+            res_ok = agent._validate_dml_non_locking(
+                conn,
+                'INSERT INTO "mfg_plant" ("id", "code", "name", "amount") VALUES (2, \'P2\', \'Plant 2\', 250.5)',
+            )
+            self.assertTrue(res_ok.startswith("SUCCESS"), res_ok)
+
+    def test_schema_cache_force_refresh_and_background_table_detection(self):
+        eng = create_engine("sqlite:///:memory:")
+        with eng.begin() as conn:
+            conn.execute(text("CREATE TABLE artist (id INTEGER PRIMARY KEY, name TEXT)"))
+
+        cache_key = "sqlite://test_same_url_schema_swap"
+        worker.SCHEMA_CACHE.pop(cache_key, None)
+
+        schema1 = worker.get_schema_meta(eng, user_query="artist", db_url=cache_key)
+        self.assertIn("Table [artist]", schema1)
+
+        # Simulate Scale 1 -> Scale 2 swap on the SAME db_url
+        with eng.begin() as conn:
+            conn.execute(text("DROP TABLE artist"))
+            conn.execute(text("CREATE TABLE hr_employee (id INTEGER PRIMARY KEY, code TEXT NOT NULL)"))
+
+        # 1) Explicit CONNECT force_refresh purges old schema immediately
+        schema2 = worker.get_schema_meta(eng, user_query="", db_url=cache_key, force_refresh=True)
+        self.assertIn("Table [hr_employee]", schema2)
+        self.assertNotIn("Table [artist]", schema2)
+
+        # 2) Background table added via SSMS/pgAdmin without CONNECT -> auto-refresh on query
+        with eng.begin() as conn:
+            conn.execute(text("CREATE TABLE fin_company (id INTEGER PRIMARY KEY, name TEXT NOT NULL)"))
+
+        schema3 = worker.get_schema_meta(eng, user_query="List all fin_company rows", db_url=cache_key)
+        self.assertIn("Table [fin_company]", schema3)
+
+    def test_delete_non_locking_validation_catches_fk_child_and_passes_when_ordered(self):
+        from agents.autogen_refiner import DatabaseExecutorAgent
+
+        eng = create_engine("sqlite:///:memory:")
+        with eng.begin() as conn:
+            conn.execute(text("CREATE TABLE artist (id INTEGER PRIMARY KEY, country TEXT)"))
+            conn.execute(text("CREATE TABLE album (id INTEGER PRIMARY KEY, artist_id INTEGER REFERENCES artist(id))"))
+            conn.execute(text("CREATE TABLE track (id INTEGER PRIMARY KEY, album_id INTEGER REFERENCES album(id))"))
+            conn.execute(text("CREATE TABLE invoice_line (id INTEGER PRIMARY KEY, track_id INTEGER REFERENCES track(id))"))
+            conn.execute(text("INSERT INTO artist VALUES (1, 'Turkey')"))
+            conn.execute(text("INSERT INTO album VALUES (10, 1)"))
+            conn.execute(text("INSERT INTO track VALUES (100, 10)"))
+            conn.execute(text("INSERT INTO invoice_line VALUES (1000, 100)"))
+
+        agent = DatabaseExecutorAgent("DatabaseExecutorAgent", engine=eng, dialect="postgresql")
+
+        with eng.connect() as conn:
+            # 1) Deleting track without deleting invoice_line first -> DATABASE_ERROR mentioning invoice_line
+            res_blocked = agent._validate_dml_non_locking(
+                conn,
+                'DELETE FROM "track" WHERE "album_id" IN (SELECT "id" FROM "album" WHERE "artist_id" = 1)',
+                previously_deleted_tables=set(),
+            )
+            self.assertTrue(res_blocked.startswith("DATABASE_ERROR"), res_blocked)
+            self.assertIn("invoice_line", res_blocked)
+
+            # 2) Once invoice_line is deleted in an earlier step -> deleting track passes
+            res_ok = agent._validate_dml_non_locking(
+                conn,
+                'DELETE FROM "track" WHERE "album_id" IN (SELECT "id" FROM "album" WHERE "artist_id" = 1)',
+                previously_deleted_tables={"invoice_line"},
+            )
+            self.assertTrue(res_ok.startswith("SUCCESS"), res_ok)
+
     def test_format_user_friendly_db_error(self):
         raw_err = '(pyodbc.ProgrammingError) (\'42S22\', "[42S22] [Microsoft][ODBC Driver 17 for SQL Server][SQL Server]Invalid column name \'StockLevel\'. (207) (SQLExecDirectW)") [SQL: SELECT * FROM Urun WHERE StockLevel < 10]'
         msg_tr = worker.format_user_friendly_db_error(raw_err, "tr")
