@@ -10,6 +10,44 @@ SCHEMA_CACHE_TTL_SECONDS = 300
 HYBRID_RAG_TABLE_THRESHOLD = 25
 
 
+def _short_col_type(raw_type) -> str:
+    """Compact type label for schema summary without bloating LLM context."""
+    s = str(raw_type or "").strip().lower()
+    if not s:
+        return ""
+    base = re.split(r"[\s(]+", s, maxsplit=1)[0]
+    aliases = {
+        "integer": "int",
+        "int4": "int",
+        "int8": "bigint",
+        "int2": "smallint",
+        "character": "varchar",
+        "nvarchar": "varchar",
+        "varchar2": "varchar",
+        "double": "float",
+        "boolean": "bool",
+        "bit": "bool",
+        "datetime": "timestamp",
+        "datetime2": "timestamp",
+    }
+    return aliases.get(base, base)
+
+
+def _is_auto_or_defaulted(col_info: dict, pk_set_lower: set, dialect_name: str) -> bool:
+    if col_info.get("default") is not None:
+        return True
+    if col_info.get("identity") is not None:
+        return True
+    auto_inc = col_info.get("autoincrement")
+    if auto_inc is True:
+        return True
+    col_low = (col_info.get("name") or "").lower()
+    if col_low in pk_set_lower:
+        if auto_inc == "auto" or dialect_name in ("oracle", "firebird"):
+            return True
+    return False
+
+
 def _build_oracle_table_catalog(engine):
     """Oracle USER_* sözlük görünümlerinden tablo, kolon, PK ve FK bilgilerini doğrudan çeker."""
     tables_info = {}
@@ -20,11 +58,17 @@ def _build_oracle_table_catalog(engine):
             return tables_info
 
         col_rows = conn.execute(
-            text("SELECT table_name, column_name FROM user_tab_columns ORDER BY table_name, column_id")
+            text("SELECT table_name, column_name, nullable, data_default, data_type FROM user_tab_columns ORDER BY table_name, column_id")
         ).fetchall()
         cols_by_tbl = {}
-        for t, c in col_rows:
+        req_by_tbl = {}
+        for row in col_rows:
+            t, c = row[0], row[1]
             cols_by_tbl.setdefault(t, []).append(c)
+            if len(row) >= 5:
+                nullable, data_default, data_type = row[2], row[3], row[4]
+                if str(nullable or "").upper() == "N" and (data_default is None or str(data_default).strip() == ""):
+                    req_by_tbl.setdefault(t, []).append((c, _short_col_type(data_type)))
 
         pk_rows = conn.execute(
             text("""
@@ -58,16 +102,24 @@ def _build_oracle_table_catalog(engine):
     for table in table_names:
         cols = cols_by_tbl.get(table, [])
         pks = pks_by_tbl.get(table, [])
+        pk_low = {p.lower() for p in pks}
         fk_strs = fks_by_tbl.get(table, [])
         ref_tables = refs_by_tbl.get(table, set())
+        required_cols = [
+            f"{c}:{t}" if t else c
+            for c, t in req_by_tbl.get(table, [])
+            if c.lower() not in pk_low
+        ]
         pk_part = f" (PK: {', '.join(pks)})" if pks else ""
         fk_part = f" | FK: [{'; '.join(fk_strs)}]" if fk_strs else ""
-        summary = f"Table {table}{pk_part} Columns: {cols}{fk_part}"
+        req_part = f" | Required: [{', '.join(required_cols)}]" if required_cols else ""
+        summary = f"Table {table}{pk_part} Columns: {cols}{fk_part}{req_part}"
         tables_info[table] = {
             "columns": cols,
             "pks": pks,
             "fks": fk_strs,
             "ref_tables": ref_tables,
+            "required_cols": required_cols,
             "summary": summary,
         }
     return tables_info
@@ -79,7 +131,13 @@ def _build_mssql_table_catalog(engine):
     with engine.connect() as conn:
         col_rows = conn.execute(
             text("""
-                SELECT t.name AS table_name, c.name AS column_name
+                SELECT
+                    t.name AS table_name,
+                    c.name AS column_name,
+                    c.is_nullable,
+                    c.is_identity,
+                    c.default_object_id,
+                    TYPE_NAME(c.user_type_id) AS data_type
                 FROM sys.tables t
                 JOIN sys.columns c ON t.object_id = c.object_id
                 WHERE t.is_ms_shipped = 0
@@ -91,12 +149,19 @@ def _build_mssql_table_catalog(engine):
             return tables_info
 
         cols_by_tbl = {}
+        req_by_tbl = {}
         table_names = []
-        for t, c in col_rows:
+        for row in col_rows:
+            t, c = row[0], row[1]
             if t not in cols_by_tbl:
                 table_names.append(t)
                 cols_by_tbl[t] = []
             cols_by_tbl[t].append(c)
+            if len(row) >= 6:
+                is_nullable, is_identity, default_obj_id, data_type = row[2], row[3], row[4], row[5]
+                if not is_nullable and not is_identity and not default_obj_id:
+                    st = _short_col_type(data_type)
+                    req_by_tbl.setdefault(t, []).append(f"{c}:{st}" if st else c)
 
         pk_rows = conn.execute(
             text("""
@@ -143,14 +208,17 @@ def _build_mssql_table_catalog(engine):
         pks = pks_by_tbl.get(table, [])
         fk_strs = fks_by_tbl.get(table, [])
         ref_tables = refs_by_tbl.get(table, set())
+        required_cols = req_by_tbl.get(table, [])
         pk_part = f" (PK: {', '.join(pks)})" if pks else ""
         fk_part = f" | FK: [{'; '.join(fk_strs)}]" if fk_strs else ""
-        summary = f"Table [{table}]{pk_part} Columns: {cols}{fk_part}"
+        req_part = f" | Required: [{', '.join(required_cols)}]" if required_cols else ""
+        summary = f"Table [{table}]{pk_part} Columns: {cols}{fk_part}{req_part}"
         tables_info[table] = {
             "columns": cols,
             "pks": pks,
             "fks": fk_strs,
             "ref_tables": ref_tables,
+            "required_cols": required_cols,
             "summary": summary,
         }
     return tables_info
@@ -173,13 +241,21 @@ def _build_table_catalog(engine):
 
     tables_info = {}
     for table in table_names:
-        cols = [c['name'] for c in inspector.get_columns(table)]
+        col_defs = inspector.get_columns(table)
+        cols = [c['name'] for c in col_defs]
         pks = []
         try:
             pk_info = inspector.get_pk_constraint(table)
             pks = pk_info.get('constrained_columns') or []
         except Exception:
             pass
+        pk_low = {p.lower() for p in pks}
+
+        required_cols = []
+        for c in col_defs:
+            if c.get("nullable") is False and not _is_auto_or_defaulted(c, pk_low, dialect_name):
+                st = _short_col_type(c.get("type"))
+                required_cols.append(f"{c['name']}:{st}" if st else c['name'])
 
         fk_strs = []
         ref_tables = set()
@@ -198,13 +274,15 @@ def _build_table_catalog(engine):
 
         pk_part = f" (PK: {', '.join(pks)})" if pks else ""
         fk_part = f" | FK: [{'; '.join(fk_strs)}]" if fk_strs else ""
-        summary = f"Table [{table}]{pk_part} Columns: {cols}{fk_part}"
+        req_part = f" | Required: [{', '.join(required_cols)}]" if required_cols else ""
+        summary = f"Table [{table}]{pk_part} Columns: {cols}{fk_part}{req_part}"
 
         tables_info[table] = {
             "columns": cols,
             "pks": pks,
             "fks": fk_strs,
             "ref_tables": ref_tables,
+            "required_cols": required_cols,
             "summary": summary,
         }
     return tables_info
@@ -289,26 +367,68 @@ def generate_schema_suggestions(tables_info: dict) -> list:
     return suggestions[:4]
 
 
-def get_schema_meta(engine, user_query: str = "", db_url: str = None, vanna_agent=None, threshold=None):
+def invalidate_schema_cache(cache_key: str = None) -> None:
+    """Belirli bir db_url veya tum SCHEMA_CACHE girdilerini temizler."""
+    with schema_lock:
+        if cache_key:
+            SCHEMA_CACHE.pop(cache_key, None)
+        else:
+            SCHEMA_CACHE.clear()
+
+
+def _query_mentions_unknown_table(user_query: str, tables_info: dict) -> bool:
+    """
+    Kullanici sorusunda snake_case bir tablo adi (orn. hr_employee, sales_customer_acct)
+    geciyor ancak mevcut SCHEMA_CACHE'teki tablo veya sutunlarda yoksa True doner.
+    SSMS/pgAdmin ile arkaplanda yeni tablo eklendiginde otomatik tazelemeyi tetikler.
+    """
+    if not user_query or not tables_info:
+        return False
+    known_tables = {t.lower() for t in tables_info.keys()}
+    known_cols = set()
+    for info in tables_info.values():
+        for c in (info.get("columns") or []):
+            known_cols.add(str(c).lower())
+    candidates = re.findall(r"\b[a-zA-Z][a-zA-Z0-9]*_[a-zA-Z0-9_]+\b", user_query)
+    for cand in candidates:
+        low = cand.lower()
+        if low not in known_tables and low not in known_cols:
+            return True
+    return False
+
+
+def get_schema_meta(engine, user_query: str = "", db_url: str = None, vanna_agent=None, threshold=None, force_refresh: bool = False):
     try:
         cache_key = db_url or str(getattr(engine, 'url', 'default'))
         now = time.time()
-        with schema_lock:
-            cached = SCHEMA_CACHE.get(cache_key)
-            if cached and (now - cached["ts"] < SCHEMA_CACHE_TTL_SECONDS):
-                tables_info = cached["tables"]
-            else:
+        tables_info = None
+        if not force_refresh:
+            with schema_lock:
+                cached = SCHEMA_CACHE.get(cache_key)
+                if cached and (now - cached["ts"] < SCHEMA_CACHE_TTL_SECONDS):
+                    tables_info = cached["tables"]
+
+            # Arkaplanda (SSMS/pgAdmin vb.) yeni tablo eklendiyse otomatik tazele
+            if tables_info is not None and _query_mentions_unknown_table(user_query, tables_info):
+                print(f"[SchemaService] Sorguda onbellekte olmayan tablo adi algilandi; sema tazeleniyor ({cache_key}).")
+                force_refresh = True
                 tables_info = None
 
+        rebuilt = False
         if tables_info is None:
             tables_info = _build_table_catalog(engine)
+            rebuilt = True
             with schema_lock:
                 SCHEMA_CACHE[cache_key] = {"tables": tables_info, "ts": now}
 
         all_table_names = list(tables_info.keys())
+        eff_threshold = HYBRID_RAG_TABLE_THRESHOLD if threshold is None else threshold
+
+        # CONNECT aninda (> threshold ise) ChromaDB indeksini de hemen tazele
+        if len(all_table_names) > eff_threshold and vanna_agent is not None and (rebuilt or force_refresh):
+            vanna_agent.index_schema_summaries(cache_key, tables_info, force_refresh=force_refresh)
 
         # Kucuk/Orta veritabanlari (<= 25 tablo): Sifir eksik tablo riski icin tum sema + FK'lar
-        eff_threshold = HYBRID_RAG_TABLE_THRESHOLD if threshold is None else threshold
         if len(all_table_names) <= eff_threshold or not user_query or vanna_agent is None:
             meta = "### DATABASE SCHEMA & RELATIONSHIPS:\n"
             for info in tables_info.values():
@@ -316,7 +436,8 @@ def get_schema_meta(engine, user_query: str = "", db_url: str = None, vanna_agen
             return meta
 
         # Buyuk veritabanlari (> 25 tablo): ChromaDB RAG + 1-hop FK komsulugu + Tum tablo listesi
-        vanna_agent.index_schema_summaries(cache_key, tables_info)
+        if not rebuilt and not force_refresh:
+            vanna_agent.index_schema_summaries(cache_key, tables_info)
         related_docs = vanna_agent.retrieve_relevant_tables(user_query, n_results=10)
 
         selected_tables = set()
@@ -324,6 +445,11 @@ def get_schema_meta(engine, user_query: str = "", db_url: str = None, vanna_agen
             m = re.search(r'Table\s+\[([^\]]+)\]', str(doc))
             if m and m.group(1) in tables_info:
                 selected_tables.add(m.group(1))
+
+        # Soruda acikca adi gecen tablolari da dogrudan dahil et (RAG kacirsa bile garantiye al)
+        for t in all_table_names:
+            if re.search(rf"\b{re.escape(t)}\b", user_query, re.IGNORECASE):
+                selected_tables.add(t)
 
         # 1-hop FK komsularini (hem parent hem child) ekle
         neighbors = set()
@@ -345,4 +471,3 @@ def get_schema_meta(engine, user_query: str = "", db_url: str = None, vanna_agen
         return meta
     except Exception as e:
         return f"Schema Error: {str(e)}"
-

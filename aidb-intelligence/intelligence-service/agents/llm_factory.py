@@ -1,7 +1,13 @@
+import asyncio
 import base64
+from collections import deque
 import json
 import mimetypes
 import os
+import re
+import threading
+import time
+import urllib.error
 import urllib.request
 import ollama
 from autogen_ext.models.ollama import OllamaChatCompletionClient
@@ -13,6 +19,163 @@ DEFAULT_BASE_URLS = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta/openai/",
     "groq": "https://api.groq.com/openai/v1",
 }
+
+# Gemini Free Tier 15 RPM limitini asmamak icin guvenli kayan pencere (sliding window) hiz sinirlayici
+DEFAULT_GEMINI_RPM_LIMIT = int(os.environ.get("AIDB_GEMINI_RPM_LIMIT", "14"))
+
+
+def is_gemini_endpoint(provider: str, base_url: str = "") -> bool:
+    return (provider or "").strip().lower() == "gemini" or "generativelanguage.googleapis.com" in (base_url or "").lower()
+
+
+def _extract_retry_delay_seconds(err: Exception, default_sec: float = 5.0) -> float:
+    msg = str(err or "")
+    for pat in (r"Please retry in\s+([0-9]+(?:\.[0-9]+)?)s", r"retryDelay['\"]?\s*:\s*['\"]?([0-9]+(?:\.[0-9]+)?)s"):
+        m = re.search(pat, msg, re.IGNORECASE)
+        if m:
+            try:
+                return min(max(float(m.group(1)) + 0.5, 1.0), 35.0)
+            except ValueError:
+                pass
+    return default_sec
+
+
+def _is_rate_limit_error(err: Exception) -> bool:
+    if err is None:
+        return False
+    if err.__class__.__name__ == "RateLimitError":
+        return True
+    if isinstance(err, urllib.error.HTTPError) and err.code == 429:
+        return True
+    msg = str(err).lower()
+    return "429" in msg or "rate_limit" in msg or "resource_exhausted" in msg or "quota exceeded" in msg
+
+
+class SlidingWindowRateLimiter:
+    """Thread-safe ve async-uyumlu kayan pencere (60s) RPM hiz sinirlayici."""
+
+    def __init__(self, max_requests: int = DEFAULT_GEMINI_RPM_LIMIT, window_seconds: float = 60.0):
+        self.max_requests = max(0, int(max_requests))
+        self.window_seconds = float(window_seconds)
+        self._timestamps = deque()
+        self._lock = threading.Lock()
+
+    def _reserve_or_wait_time(self) -> float:
+        if self.max_requests <= 0:
+            return 0.0
+        now = time.monotonic()
+        with self._lock:
+            cutoff = now - self.window_seconds
+            while self._timestamps and self._timestamps[0] <= cutoff:
+                self._timestamps.popleft()
+            if len(self._timestamps) < self.max_requests:
+                self._timestamps.append(now)
+                return 0.0
+            oldest = self._timestamps[0]
+            return max(0.05, (oldest + self.window_seconds) - now + 0.05)
+
+    def acquire_sync(self) -> None:
+        while True:
+            wait = self._reserve_or_wait_time()
+            if wait <= 0.0:
+                return
+            print(f"[LLMFactory] Gemini RPM limiti ({self.max_requests}/dk) koruma beklemesi: {wait:.2f}s...")
+            time.sleep(wait)
+
+    async def acquire_async(self, cancellation_token=None) -> None:
+        while True:
+            if cancellation_token is not None and cancellation_token.is_cancelled():
+                return
+            wait = self._reserve_or_wait_time()
+            if wait <= 0.0:
+                return
+            print(f"[LLMFactory] Gemini RPM limiti ({self.max_requests}/dk) koruma beklemesi: {wait:.2f}s...")
+            await asyncio.sleep(wait)
+
+
+GEMINI_RATE_LIMITER = SlidingWindowRateLimiter(max_requests=DEFAULT_GEMINI_RPM_LIMIT, window_seconds=60.0)
+
+
+class RateLimitedOpenAIChatCompletionClient(OpenAIChatCompletionClient):
+    """Gemini gibi RPM sinirli bulut API'leri icin kayan pencere + 429 retry destekli AutoGen istemcisi."""
+
+    def __init__(self, *args, rate_limiter: SlidingWindowRateLimiter = None, max_429_retries: int = 2, **kwargs):
+        self._rate_limiter = rate_limiter
+        self._max_429_retries = max(0, int(max_429_retries))
+        super().__init__(*args, **kwargs)
+
+    async def create(
+        self,
+        messages,
+        *,
+        tools=(),
+        tool_choice="auto",
+        json_output=None,
+        extra_create_args=None,
+        cancellation_token=None,
+    ):
+        for attempt in range(self._max_429_retries + 1):
+            if self._rate_limiter is not None:
+                await self._rate_limiter.acquire_async(cancellation_token=cancellation_token)
+            try:
+                return await super().create(
+                    messages,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    json_output=json_output,
+                    extra_create_args=dict(extra_create_args or {}),
+                    cancellation_token=cancellation_token,
+                )
+            except Exception as err:
+                if (
+                    attempt < self._max_429_retries
+                    and (cancellation_token is None or not cancellation_token.is_cancelled())
+                    and _is_rate_limit_error(err)
+                ):
+                    delay = _extract_retry_delay_seconds(err)
+                    print(f"[LLMFactory] HTTP 429 algilandi (deneme {attempt + 1}/{self._max_429_retries}), {delay:.1f}s bekleniyor...")
+                    await asyncio.sleep(delay)
+                    continue
+                raise
+
+    async def create_stream(
+        self,
+        messages,
+        *,
+        tools=(),
+        tool_choice="auto",
+        json_output=None,
+        extra_create_args=None,
+        cancellation_token=None,
+    ):
+        for attempt in range(self._max_429_retries + 1):
+            if self._rate_limiter is not None:
+                await self._rate_limiter.acquire_async(cancellation_token=cancellation_token)
+            yielded_any = False
+            try:
+                async for chunk in super().create_stream(
+                    messages,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    json_output=json_output,
+                    extra_create_args=dict(extra_create_args or {}),
+                    cancellation_token=cancellation_token,
+                ):
+                    yielded_any = True
+                    yield chunk
+                return
+            except Exception as err:
+                if (
+                    not yielded_any
+                    and attempt < self._max_429_retries
+                    and (cancellation_token is None or not cancellation_token.is_cancelled())
+                    and _is_rate_limit_error(err)
+                ):
+                    delay = _extract_retry_delay_seconds(err)
+                    print(f"[LLMFactory] Stream HTTP 429 algilandi (deneme {attempt + 1}/{self._max_429_retries}), {delay:.1f}s bekleniyor...")
+                    await asyncio.sleep(delay)
+                    continue
+                raise
 
 # 6 GB VRAM (RTX 4050) donanimi icin guvenli varsayilan Ollama secenekleri
 # VRAM tasmasini ve 0xc0000409 CUDA cokmesini onlemek icin num_ctx ve num_gpu sinirlanir.
@@ -240,10 +403,13 @@ def create_autogen_model_client(llm_config: dict | None = None):
         return ResilientOllamaChatCompletionClient(**kwargs)
 
     # OpenAI, Gemini, Groq ve diğer OpenAI-uyumlu endpointler
-    return OpenAIChatCompletionClient(
+    resolved_base_url = cfg["baseUrl"] or DEFAULT_BASE_URLS.get(provider, DEFAULT_BASE_URLS["openai"])
+    client_cls = RateLimitedOpenAIChatCompletionClient if is_gemini_endpoint(provider, resolved_base_url) else OpenAIChatCompletionClient
+    extra_kwargs = {"rate_limiter": GEMINI_RATE_LIMITER} if client_cls is RateLimitedOpenAIChatCompletionClient else {}
+    return client_cls(
         model=model,
         api_key=cfg["apiKey"] or "EMPTY",
-        base_url=cfg["baseUrl"] or DEFAULT_BASE_URLS.get(provider, DEFAULT_BASE_URLS["openai"]),
+        base_url=resolved_base_url,
         model_info={
             "vision": cfg["supports_native_vision"],
             "function_calling": True,
@@ -251,6 +417,7 @@ def create_autogen_model_client(llm_config: dict | None = None):
             "family": "unknown",
             "structured_output": True,
         },
+        **extra_kwargs,
     )
 
 
@@ -299,9 +466,21 @@ def generate_fast_completion(system_prompt: str, user_prompt: str, llm_config: d
         headers["Authorization"] = f"Bearer {cfg['apiKey']}"
 
     req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
-    return body["choices"][0]["message"]["content"].strip()
+    use_gemini_limiter = is_gemini_endpoint(provider, base_url)
+    for attempt in range(3):
+        if use_gemini_limiter:
+            GEMINI_RATE_LIMITER.acquire_sync()
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            return body["choices"][0]["message"]["content"].strip()
+        except Exception as err:
+            if use_gemini_limiter and attempt < 2 and _is_rate_limit_error(err):
+                delay = _extract_retry_delay_seconds(err)
+                print(f"[LLMFactory] Fast completion HTTP 429, {delay:.1f}s bekleniyor...")
+                time.sleep(delay)
+                continue
+            raise
 
 
 def generate_multimodal_completion(
@@ -360,6 +539,18 @@ def generate_multimodal_completion(
         headers["Authorization"] = f"Bearer {cfg['apiKey']}"
 
     req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=90) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
-    return body["choices"][0]["message"]["content"].strip()
+    use_gemini_limiter = is_gemini_endpoint(provider, base_url)
+    for attempt in range(3):
+        if use_gemini_limiter:
+            GEMINI_RATE_LIMITER.acquire_sync()
+        try:
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            return body["choices"][0]["message"]["content"].strip()
+        except Exception as err:
+            if use_gemini_limiter and attempt < 2 and _is_rate_limit_error(err):
+                delay = _extract_retry_delay_seconds(err)
+                print(f"[LLMFactory] Multimodal HTTP 429, {delay:.1f}s bekleniyor...")
+                time.sleep(delay)
+                continue
+            raise

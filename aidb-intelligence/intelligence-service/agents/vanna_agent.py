@@ -1,3 +1,4 @@
+import hashlib
 import os
 import json
 import pandas as pd
@@ -64,17 +65,50 @@ class AIDBVanna(ChromaDB_VectorStore, Ollama):
         if 'mysql' in url: return 'mysql'
         return 'sqlite'
 
-    def index_schema_summaries(self, db_url: str, table_summaries: dict):
+    def invalidate_schema_index(self, db_url: str = None):
+        """Clear tracked schema signatures and stale DDL vectors in ChromaDB."""
+        if not hasattr(self, '_indexed_dbs'):
+            self._indexed_dbs = set()
+        if not hasattr(self, '_indexed_signatures'):
+            self._indexed_signatures = {}
+        if db_url:
+            self._indexed_dbs.discard(db_url)
+            self._indexed_signatures.pop(db_url, None)
+        else:
+            self._indexed_dbs.clear()
+            self._indexed_signatures.clear()
+        try:
+            ddl_col = getattr(self, "ddl_collection", None)
+            if ddl_col is not None:
+                existing = ddl_col.get()
+                ids = (existing or {}).get("ids") or []
+                if ids:
+                    ddl_col.delete(ids=ids)
+        except Exception as e:
+            print(f"[VannaRAG] Eski DDL temizleme uyarisi: {e}")
+
+    def index_schema_summaries(self, db_url: str, table_summaries: dict, force_refresh: bool = False):
         """Buyuk veritabanlari icin tablo ozetlerini ChromaDB vektor deposuna indeksler."""
         if not hasattr(self, '_indexed_dbs'):
             self._indexed_dbs = set()
-        if db_url in self._indexed_dbs:
+        if not hasattr(self, '_indexed_signatures'):
+            self._indexed_signatures = {}
+
+        sig_raw = "|".join(sorted(str(k).lower() for k in (table_summaries or {}).keys()))
+        signature = hashlib.sha256(sig_raw.encode("utf-8")).hexdigest()[:16]
+
+        if not force_refresh and self._indexed_signatures.get(db_url) == signature:
             return
+
+        if force_refresh or self._indexed_signatures.get(db_url) != signature:
+            self.invalidate_schema_index(db_url)
+
         try:
             for table_name, info in table_summaries.items():
                 self.add_ddl(info["summary"])
             self._indexed_dbs.add(db_url)
-            print(f"[VannaRAG] {len(table_summaries)} tablo ChromaDB'ye indekslendi.")
+            self._indexed_signatures[db_url] = signature
+            print(f"[VannaRAG] {len(table_summaries)} tablo ChromaDB'ye indekslendi (sig={signature}).")
         except Exception as e:
             print(f"[VannaRAG] Indeksleme uyarisi: {e}")
 
