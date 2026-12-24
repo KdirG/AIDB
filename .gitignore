@@ -49,6 +49,7 @@ chroma.sqlite3
 
 # Logs & OS / Office Artifacts
 *.log
+tests/autonomous_fuzzer/logs/
 .DS_Store
 Thumbs.db
 ~$*

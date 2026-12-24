@@ -1,0 +1,29 @@
+# Core orchestration & HTTP/SSE
+requests>=2.31.0
+urllib3>=2.0.0
+
+# Testcontainers (5 relational dialects)
+testcontainers>=4.8.0
+
+# Database introspection & dialect drivers
+SQLAlchemy>=2.0.25
+psycopg2-binary>=2.9.9
+PyMySQL>=1.1.0
+cryptography>=42.0.0
+pyodbc>=5.1.0
+oracledb>=2.2.0
+firebirdsql>=1.3.0
+sqlalchemy-firebird>=2.0.0
+
+# Synthetic enterprise data generation
+Faker>=24.0.0
+
+# LLM OpenAI-compatible client (Ollama / OpenAI / vLLM)
+openai>=1.30.0
+
+# Terminal dashboard rendering
+rich>=13.7.0
+
+# Live Web Dashboard (FastAPI + Uvicorn SSE)
+fastapi>=0.111.0
+uvicorn>=0.30.0
