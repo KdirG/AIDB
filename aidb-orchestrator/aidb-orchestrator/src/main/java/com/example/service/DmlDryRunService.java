@@ -40,6 +40,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Types;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -228,22 +229,35 @@ public class DmlDryRunService {
                                 String tbl = ins.getTable() != null ? stripQuotes(ins.getTable().getName()) : "";
                                 DmlSchemaHelper.TableSchemaMeta tMeta = schemaCache.computeIfAbsent(
                                         tbl.toLowerCase(), k -> schemaHelper.inspectTableSchemaMeta(conn, strategy, tbl));
-                                int cnt = stmt.executeUpdate(s);
-                                if (cnt > 0) totalAffected += cnt;
                                 List<String> cols = new ArrayList<>();
                                 if (ins.getColumns() != null) {
                                     for (Column c : ins.getColumns()) cols.add(stripQuotes(c.getColumnName()));
                                 }
                                 String pkCol = tMeta.pkColumn != null ? tMeta.pkColumn : (cols.isEmpty() ? null : cols.get(0));
-                                for (Map<String, Object> rowMap : extractInsertRows(ins, cols)) {
-                                    Object pkVal = pkCol != null ? schemaHelper.getValueIgnoreCase(rowMap, pkCol) : null;
-                                    if (pkCol != null && pkVal != null) {
-                                        Map<String, Object> uStep = new LinkedHashMap<>();
-                                        uStep.put("undoType", "DELETE_INSERTED");
-                                        uStep.put("table", tMeta.actualTableName != null ? tMeta.actualTableName : tbl);
-                                        uStep.put("pkColumn", pkCol);
-                                        uStep.put("pkValue", pkVal);
-                                        undoSteps.add(uStep);
+                                List<Object> capturedPks = new ArrayList<>();
+                                int cnt = executeInsertCaptureKeys(stmt, s, pkCol, strategy.getDbType(), capturedPks);
+                                if (cnt > 0) totalAffected += cnt;
+
+                                if (capturedPks.isEmpty()) {
+                                    for (Map<String, Object> rowMap : extractInsertRows(ins, cols)) {
+                                        Object pkVal = pkCol != null ? schemaHelper.getValueIgnoreCase(rowMap, pkCol) : null;
+                                        if (pkVal != null) {
+                                            capturedPks.add(pkVal);
+                                        }
+                                    }
+                                }
+
+                                String actualTbl = tMeta.actualTableName != null ? tMeta.actualTableName : tbl;
+                                if (pkCol != null) {
+                                    for (Object pkVal : capturedPks) {
+                                        if (pkVal != null) {
+                                            Map<String, Object> uStep = new LinkedHashMap<>();
+                                            uStep.put("undoType", "DELETE_INSERTED");
+                                            uStep.put("table", actualTbl);
+                                            uStep.put("pkColumn", pkCol);
+                                            uStep.put("pkValue", pkVal);
+                                            undoSteps.add(uStep);
+                                        }
                                     }
                                 }
                             } else {
@@ -705,6 +719,70 @@ public class DmlDryRunService {
         response.put("diffs", allDiffs);
         response.put("steps", steps);
         return response;
+    }
+
+    private int executeInsertCaptureKeys(
+            java.sql.Statement stmt,
+            String sql,
+            String pkCol,
+            String dbType,
+            List<Object> capturedPks) throws SQLException {
+        String upper = sql != null ? sql.toUpperCase() : "";
+        boolean hasReturning = upper.contains(" RETURNING ");
+        boolean preferNamedKey = !hasReturning && pkCol != null && !pkCol.isBlank()
+                && ("postgresql".equalsIgnoreCase(dbType)
+                || "oracle".equalsIgnoreCase(dbType)
+                || "firebird".equalsIgnoreCase(dbType));
+
+        int cnt;
+        boolean keysRequested = false;
+        if (preferNamedKey) {
+            try {
+                cnt = stmt.executeUpdate(sql, new String[]{pkCol});
+                keysRequested = true;
+            } catch (SQLFeatureNotSupportedException e) {
+                cnt = stmt.executeUpdate(sql, java.sql.Statement.RETURN_GENERATED_KEYS);
+                keysRequested = true;
+            }
+        } else if (!hasReturning) {
+            try {
+                cnt = stmt.executeUpdate(sql, java.sql.Statement.RETURN_GENERATED_KEYS);
+                keysRequested = true;
+            } catch (SQLFeatureNotSupportedException e) {
+                cnt = stmt.executeUpdate(sql);
+            }
+        } else {
+            cnt = stmt.executeUpdate(sql);
+        }
+
+        if (keysRequested) {
+            try (ResultSet gk = stmt.getGeneratedKeys()) {
+                if (gk != null) {
+                    ResultSetMetaData md = gk.getMetaData();
+                    int colCount = md != null ? md.getColumnCount() : 1;
+                    int pkIdx = 1;
+                    if (pkCol != null && md != null) {
+                        for (int i = 1; i <= colCount; i++) {
+                            String lbl = md.getColumnLabel(i);
+                            String name = md.getColumnName(i);
+                            if (pkCol.equalsIgnoreCase(lbl) || pkCol.equalsIgnoreCase(name)) {
+                                pkIdx = i;
+                                break;
+                            }
+                        }
+                    }
+                    while (gk.next()) {
+                        Object keyVal = gk.getObject(pkIdx);
+                        if (keyVal != null) {
+                            capturedPks.add(keyVal);
+                        }
+                    }
+                }
+            } catch (SQLException ignored) {
+                // Fallback to explicit INSERT column values if driver does not expose generated keys
+            }
+        }
+        return cnt;
     }
 
     private List<Map<String, Object>> extractInsertRows(Insert ins, List<String> cols) {
