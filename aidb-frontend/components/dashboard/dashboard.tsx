@@ -92,9 +92,9 @@ export function Dashboard() {
 
   useEffect(() => { scrollToBottom() }, [messages, scrollToBottom])
 
-  const loadHistory = useCallback(async () => {
+  const loadHistory = useCallback(async (): Promise<boolean> => {
     const token = localStorage.getItem('token')
-    if (!token) return
+    if (!token) return false
     try {
       const response = await fetch(`${getApiEndpoint()}/api/v1/history`, {
         headers: { 'Authorization': `Bearer ${token}` }
@@ -102,11 +102,19 @@ export function Dashboard() {
       if (response.ok) {
         const data = await response.json();
         setQueryHistory(data);
+        return true
       } else if (response.status === 401) {
-        router.push('/login')
+        localStorage.removeItem('token')
+        localStorage.removeItem('username')
+        localStorage.removeItem('role')
+        setIsAuthenticated(false)
+        router.replace('/login')
+        return false
       }
+      return true
     } catch (err) {
       console.warn("[AIDB] Geçmiş yükleme hatası (Backend henüz hazır olmayabilir):", err);
+      return true
     }
   }, [router]);
 
@@ -176,35 +184,43 @@ export function Dashboard() {
     setIsMounted(true)
     const token = localStorage.getItem('token')
     if (!token) {
-      router.push('/login')
-    } else {
-      setIsAuthenticated(true)
-      loadHistory()
-      loadDocuments()
-      
-      // Eski oturumlardan kalıcı localStorage'da kalmış olabilecek hayalet DB bilgisini temizle
-      localStorage.removeItem('aidb_active_db');
-      localStorage.removeItem('aidb_active_db_name');
-      localStorage.removeItem('aidb_active_db_url');
+      router.replace('/login')
+      return
+    }
 
-      // Sadece mevcut oturum içi yenilemelerde (F5) aktif veritabanı durumunu geri yükle
-      const storedDbId = sessionStorage.getItem('aidb_active_db');
-      const storedDbName = sessionStorage.getItem('aidb_active_db_name');
-      const storedDbType = sessionStorage.getItem('aidb_active_db_type');
-      const storedConnUrl = sessionStorage.getItem('aidb_active_db_url');
-      const storedSuggestions = sessionStorage.getItem('aidb_active_db_suggestions');
-      if (storedDbName) {
-        setActiveDatabase({ 
-          id: storedDbId ? parseInt(storedDbId) : null, 
-          dbName: storedDbName,
-          dbType: storedDbType || undefined,
-          connectionUrl: storedConnUrl || undefined
-        });
-        setMetrics(prev => ({ ...prev, dbConnected: true }));
-        if (storedSuggestions) {
-          try { setDynamicSuggestions(JSON.parse(storedSuggestions)); } catch {}
-        }
+    let cancelled = false
+    loadHistory().then((valid) => {
+      if (cancelled || !valid) return
+      setIsAuthenticated(true)
+      loadDocuments()
+    })
+
+    // Eski oturumlardan kalıcı localStorage'da kalmış olabilecek hayalet DB bilgisini temizle
+    localStorage.removeItem('aidb_active_db');
+    localStorage.removeItem('aidb_active_db_name');
+    localStorage.removeItem('aidb_active_db_url');
+
+    // Sadece mevcut oturum içi yenilemelerde (F5) aktif veritabanı durumunu geri yükle
+    const storedDbId = sessionStorage.getItem('aidb_active_db');
+    const storedDbName = sessionStorage.getItem('aidb_active_db_name');
+    const storedDbType = sessionStorage.getItem('aidb_active_db_type');
+    const storedConnUrl = sessionStorage.getItem('aidb_active_db_url');
+    const storedSuggestions = sessionStorage.getItem('aidb_active_db_suggestions');
+    if (storedDbName) {
+      setActiveDatabase({ 
+        id: storedDbId ? parseInt(storedDbId) : null, 
+        dbName: storedDbName,
+        dbType: storedDbType || undefined,
+        connectionUrl: storedConnUrl || undefined
+      });
+      setMetrics(prev => ({ ...prev, dbConnected: true }));
+      if (storedSuggestions) {
+        try { setDynamicSuggestions(JSON.parse(storedSuggestions)); } catch {}
       }
+    }
+
+    return () => {
+      cancelled = true
     }
   }, [router, loadHistory])
 
