@@ -9,7 +9,7 @@ from autogen_agentchat.messages import ChatMessage, TextMessage
 from autogen_agentchat.teams import RoundRobinGroupChat
 from autogen_agentchat.conditions import TextMentionTermination, MaxMessageTermination
 from autogen_core import CancellationToken
-from sqlalchemy import text
+from sqlalchemy import inspect, text
 from agents.vanna_agent import vn as vanna
 from agents.privacy_shield import PiiPrivacyShield, is_cloud_llm
 from agents.rule_verifier import (
@@ -77,6 +77,8 @@ class DatabaseExecutorAgent(BaseChatAgent):
         self._schema_context = schema_context or ""
         self._doc_context = extract_document_context(self._schema_context)
         self._schema_graph = SchemaGraph(self._schema_context)
+        self._table_meta_cache = {}
+        self._reverse_fk_cache = None
 
     @property
     def produced_message_types(self) -> Sequence[type[ChatMessage]]:
@@ -99,7 +101,234 @@ class DatabaseExecutorAgent(BaseChatAgent):
     def _to_sql(node, sg_dialect) -> str:
         return node.sql(dialect=sg_dialect) if sg_dialect else node.sql()
 
-    def _validate_dml_non_locking(self, conn, clean_sql: str) -> str:
+    def _get_table_constraints(self, conn, table_name: str):
+        """Read and cache column nullability/defaults and PK metadata without locking."""
+        if not table_name:
+            return None
+        key = table_name.strip('"`[] ').lower()
+        if key in self._table_meta_cache:
+            return self._table_meta_cache[key]
+        try:
+            inspector = inspect(conn)
+            all_tables = inspector.get_table_names()
+            actual = next((t for t in all_tables if t.lower() == key), None)
+            if not actual:
+                self._table_meta_cache[key] = None
+                return None
+            cols = inspector.get_columns(actual)
+            pk_info = inspector.get_pk_constraint(actual) or {}
+            pks = pk_info.get("constrained_columns") or []
+            meta = {"actual_name": actual, "columns": cols, "pks": pks}
+            self._table_meta_cache[key] = meta
+            return meta
+        except Exception:
+            return None
+
+    @staticmethod
+    def _extract_literal_value(expr):
+        if expr is None or isinstance(expr, sg_exp.Null):
+            return None, True
+        if isinstance(expr, sg_exp.Literal):
+            if expr.is_int:
+                try:
+                    return int(expr.this), True
+                except ValueError:
+                    return expr.this, True
+            if expr.is_number:
+                try:
+                    return float(expr.this), True
+                except ValueError:
+                    return expr.this, True
+            return str(expr.this), True
+        if isinstance(expr, sg_exp.Neg) and isinstance(expr.this, sg_exp.Literal) and expr.this.is_number:
+            try:
+                val = -int(expr.this.this) if expr.this.is_int else -float(expr.this.this)
+                return val, True
+            except ValueError:
+                return None, False
+        return None, False
+
+    def _validate_insert_constraints(self, conn, tree, table_sql: str, table_name: str, col_names: list, sg_dialect) -> str:
+        meta = self._get_table_constraints(conn, table_name)
+        if not meta:
+            return ""
+
+        dialect_low = (self._dialect or "").lower()
+        pk_list = meta["pks"]
+        pk_low = {p.lower() for p in pk_list}
+
+        required_cols = []
+        not_null_low = set()
+        for c in meta["columns"]:
+            cname = c.get("name") or ""
+            clow = cname.lower()
+            if c.get("nullable") is False:
+                not_null_low.add(clow)
+                has_default = c.get("default") is not None or c.get("identity") is not None
+                auto_inc = c.get("autoincrement")
+                is_auto = (auto_inc is True) or (
+                    clow in pk_low and (auto_inc == "auto" or dialect_low in ("oracle", "firebird"))
+                )
+                if not has_default and not is_auto:
+                    required_cols.append(cname)
+
+        # 1) Missing required NOT NULL columns (when explicit column list is provided)
+        if col_names:
+            provided_low = {c.lower() for c in col_names}
+            missing = [c for c in required_cols if c.lower() not in provided_low]
+            if missing:
+                return (
+                    f"DATABASE_ERROR: INSERT into '{meta['actual_name']}' is missing required NOT NULL column(s): {missing}. "
+                    "Add all missing NOT NULL columns with valid, realistic non-null values."
+                )
+
+        # 2) Explicit NULL literal for a NOT NULL column & read-only PK collision check
+        values_node = tree.args.get("expression")
+        if col_names and isinstance(values_node, sg_exp.Values):
+            pk_col_idx = None
+            pk_col_actual = None
+            if len(pk_list) == 1:
+                pk_target = pk_list[0].lower()
+                for idx, cn in enumerate(col_names):
+                    if cn.lower() == pk_target:
+                        pk_col_idx = idx
+                        pk_col_actual = pk_list[0]
+                        break
+
+            pk_literals = []
+            for row_tuple in (values_node.expressions or []):
+                if not isinstance(row_tuple, sg_exp.Tuple):
+                    continue
+                row_exprs = row_tuple.expressions or []
+                for idx, cn in enumerate(col_names):
+                    if idx >= len(row_exprs):
+                        break
+                    val_expr = row_exprs[idx]
+                    if cn.lower() in not_null_low and isinstance(val_expr, sg_exp.Null):
+                        return (
+                            f"DATABASE_ERROR: INSERT into '{meta['actual_name']}' passes NULL for NOT NULL column '{cn}'. "
+                            "Replace NULL with a valid non-null value."
+                        )
+                    if pk_col_idx is not None and idx == pk_col_idx:
+                        lit_val, is_lit = self._extract_literal_value(val_expr)
+                        if is_lit and lit_val is not None:
+                            pk_literals.append(lit_val)
+
+            if pk_col_actual and pk_literals:
+                unique_pks = list(dict.fromkeys(pk_literals))
+                q_pk = self._to_sql(sg_exp.column(pk_col_actual, quoted=True), sg_dialect)
+                placeholders = ", ".join(f":pk_{i}" for i in range(len(unique_pks)))
+                params = {f"pk_{i}": v for i, v in enumerate(unique_pks)}
+                try:
+                    existing = conn.execute(
+                        text(f"SELECT {q_pk} FROM {table_sql} WHERE {q_pk} IN ({placeholders})"),
+                        params,
+                    ).fetchall()
+                    if existing:
+                        found = [r[0] for r in existing]
+                        return (
+                            f"DATABASE_ERROR: Primary key collision on '{meta['actual_name']}.{pk_col_actual}': "
+                            f"value(s) {found} already exist in the database. "
+                            f"Omit the auto-increment PK column or use a non-conflicting ID higher than current MAX({pk_col_actual})."
+                        )
+                except Exception:
+                    pass
+
+        return ""
+
+    def _get_reverse_fk_map(self, conn) -> dict:
+        """
+        Build and cache parent_table_lower -> list of non-cascading child FK references
+        using read-only SQLAlchemy inspection (zero locks, all 5 dialects).
+        """
+        if self._reverse_fk_cache is not None:
+            return self._reverse_fk_cache
+        rev_map = {}
+        try:
+            inspector = inspect(conn)
+            for child_tbl in inspector.get_table_names():
+                try:
+                    fks = inspector.get_foreign_keys(child_tbl) or []
+                except Exception:
+                    fks = []
+                for fk in fks:
+                    ref_tbl = fk.get("referred_table")
+                    if not ref_tbl or ref_tbl.lower() == child_tbl.lower():
+                        continue
+                    opts = fk.get("options") or {}
+                    ondelete = str(opts.get("ondelete") or "").strip().upper()
+                    if ondelete in ("CASCADE", "SET NULL", "SET DEFAULT"):
+                        continue
+                    src_cols = fk.get("constrained_columns") or []
+                    ref_cols = fk.get("referred_columns") or []
+                    if len(src_cols) != 1 or len(ref_cols) != 1:
+                        continue
+                    rev_map.setdefault(ref_tbl.lower(), []).append({
+                        "child_table": child_tbl,
+                        "fk_col": src_cols[0],
+                        "ref_col": ref_cols[0],
+                    })
+        except Exception:
+            rev_map = {}
+        self._reverse_fk_cache = rev_map
+        return rev_map
+
+    def _validate_delete_fk_dependencies(
+        self,
+        conn,
+        parent_table_name: str,
+        from_clause: str,
+        where_sql: str,
+        previously_deleted_tables: set,
+        sg_dialect,
+    ) -> str:
+        if not parent_table_name:
+            return ""
+        rev_map = self._get_reverse_fk_map(conn)
+        children = rev_map.get(parent_table_name.strip('"`[] ').lower()) or []
+        if not children:
+            return ""
+
+        deleted_low = {t.lower() for t in (previously_deleted_tables or set())}
+        blockers = []
+        grandchildren_hints = []
+        for ch in children:
+            child_tbl = ch["child_table"]
+            if child_tbl.lower() in deleted_low:
+                continue
+            q_child = self._to_sql(sg_exp.table_(child_tbl, quoted=True), sg_dialect)
+            q_fk = self._to_sql(sg_exp.column(ch["fk_col"], quoted=True), sg_dialect)
+            q_ref = self._to_sql(sg_exp.column(ch["ref_col"], quoted=True), sg_dialect)
+            check_sql = (
+                f"SELECT COUNT(*) FROM {q_child} "
+                f"WHERE {q_fk} IN (SELECT {q_ref} {from_clause} {where_sql})"
+            )
+            try:
+                cnt = int(conn.execute(text(check_sql)).scalar() or 0)
+            except Exception:
+                continue
+            if cnt > 0:
+                blockers.append(
+                    f"{child_tbl}.{ch['fk_col']} -> {parent_table_name}.{ch['ref_col']} ({cnt} referencing row(s))"
+                )
+                for gc in (rev_map.get(child_tbl.lower()) or []):
+                    gc_tbl = gc["child_table"]
+                    if gc_tbl.lower() not in deleted_low:
+                        grandchildren_hints.append(f"{gc_tbl}.{gc['fk_col']} -> {child_tbl}.{gc['ref_col']}")
+
+        if not blockers:
+            return ""
+
+        hint = ""
+        if grandchildren_hints:
+            hint = f" Note: child table(s) also have downstream dependents {grandchildren_hints}; delete leaf tables first."
+        return (
+            f"DATABASE_ERROR: Cannot DELETE from '{parent_table_name}' because child table(s) still reference matching rows: "
+            f"{blockers}. Add DELETE statements for those child table(s) BEFORE deleting from '{parent_table_name}' "
+            f"(leaf-to-parent order).{hint}"
+        )
+
+    def _validate_dml_non_locking(self, conn, clean_sql: str, previously_deleted_tables: set = None) -> str:
         """
         UPDATE / DELETE / INSERT sorgularını hiçbir veritabanı kilidi (row/table lock)
         veya BEGIN/ROLLBACK transaction'ı açmadan doğrular.
@@ -167,22 +396,51 @@ class DatabaseExecutorAgent(BaseChatAgent):
                     "Filtre değerlerini, sütun adlarını veya büyük/küçük harf duyarlılığını şemaya bakarak düzeltin."
                 )
 
+            # 3) DELETE ise silinecek satirlara referans veren (pakette henuz silinmemis) FK child tablolari kontrol et
+            if isinstance(tree, sg_exp.Delete):
+                del_table_name = getattr(tree.this, "name", "") or self._to_sql(tree.this, sg_dialect).strip('"`[] ')
+                fk_err = self._validate_delete_fk_dependencies(
+                    conn,
+                    del_table_name,
+                    from_clause,
+                    where_sql,
+                    previously_deleted_tables,
+                    sg_dialect,
+                )
+                if fk_err:
+                    return fk_err
+
             return (
                 f"SUCCESS: DML sorgusu kilitlemesiz (non-locking) olarak doğrulandı. "
                 f"Etkilenecek tahmini satır sayısı: {affected}"
             )
 
         if isinstance(tree, sg_exp.Insert):
+            table_name = ""
+            raw_col_names = []
             if isinstance(tree.this, sg_exp.Schema):
                 table_sql = self._to_sql(tree.this.this, sg_dialect)
+                table_name = getattr(tree.this.this, "name", "") or ""
                 cols = [self._to_sql(c, sg_dialect) for c in (tree.this.expressions or [])]
+                raw_col_names = [getattr(c, "name", "") or self._to_sql(c, sg_dialect).strip('"`[] ') for c in (tree.this.expressions or [])]
                 if cols:
                     conn.execute(text(f"SELECT {', '.join(cols)} FROM {table_sql} WHERE 1 = 0"))
                 else:
                     conn.execute(text(f"SELECT 1 FROM {table_sql} WHERE 1 = 0"))
             elif tree.this is not None:
                 table_sql = self._to_sql(tree.this, sg_dialect)
+                table_name = getattr(tree.this, "name", "") or ""
                 conn.execute(text(f"SELECT 1 FROM {table_sql} WHERE 1 = 0"))
+            else:
+                table_sql = ""
+
+            if table_name and table_sql:
+                constraint_err = self._validate_insert_constraints(
+                    conn, tree, table_sql, table_name, raw_col_names, sg_dialect
+                )
+                if constraint_err:
+                    return constraint_err
+
             return "SUCCESS: INSERT sorgusu kilitlemesiz (non-locking) AST ve şema doğrulamasından geçti."
 
         return "SUCCESS: Sorgu kilitlemesiz (non-locking) AST sözdizimi doğrulamasından geçti."
@@ -257,18 +515,30 @@ class DatabaseExecutorAgent(BaseChatAgent):
                 stmts = split_sql_statements(clean_sql)
                 if len(stmts) > 1:
                     step_summaries = []
+                    deleted_tables = set()
                     for idx_s, stmt in enumerate(stmts, start=1):
                         st_upper = stmt.lstrip().upper()
                         if st_upper.startswith("SELECT") or st_upper.startswith("WITH"):
                             conn.execute(text(stmt)).fetchall()
                             step_summaries.append(f"Adım {idx_s}: SELECT doğrulandı")
                         else:
-                            step_fb = self._validate_dml_non_locking(conn, stmt)
+                            step_fb = self._validate_dml_non_locking(
+                                conn, stmt, previously_deleted_tables=deleted_tables
+                            )
                             if step_fb.startswith("DATABASE_ERROR") or step_fb.startswith("LOGICAL_ERROR"):
                                 return Response(chat_message=TextMessage(
                                     content=f"Adım {idx_s} hatası -> {step_fb}",
                                     source=self.name,
                                 ))
+                            if st_upper.startswith("DELETE"):
+                                try:
+                                    del_tree, _ = self._parse_sql_ast(stmt)
+                                    if isinstance(del_tree, sg_exp.Delete) and del_tree.this is not None:
+                                        dt_name = getattr(del_tree.this, "name", "") or ""
+                                        if dt_name:
+                                            deleted_tables.add(dt_name.lower())
+                                except Exception:
+                                    pass
                             step_summaries.append(f"Adım {idx_s}: {step_fb}")
                     feedback = (
                         f"SUCCESS: Çoklu işlem paketi ({len(stmts)} adım) kilitlemesiz (non-locking) olarak doğrulandı.\n"
@@ -429,6 +699,7 @@ async def run_aidb_agent_workflow(
 Your only job is to write a valid {dialect_name} query based on the user request and the DB schema.
 DIALECT RULES: {dialect_rule}
 You MUST ONLY use table and column names that explicitly exist in DB SCHEMA below. NEVER invent or guess column names (e.g., StockLevel, Category) that are not in DB SCHEMA.
+For INSERT statements, you MUST include every column listed under 'Required' (NOT NULL) with valid, realistic non-null values, and avoid hardcoding Primary Key IDs (like id = 1) that may already exist.
 NEVER invent extra WHERE filters, amounts, dates, or literal values that were not explicitly requested by the user.
 You MUST ALWAYS output your SQL query in a ```sql ... ``` block. Do NOT write any other text or explanation outside the code block.
 {rule_contract_prompt}{followup_prompt_block}
