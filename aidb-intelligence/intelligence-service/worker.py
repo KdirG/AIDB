@@ -133,6 +133,7 @@ from services.db_connector import (
     ENGINE_CACHE,
     engine_cache,
     engine_lock,
+    translator_lock,
 )
 from services.schema_service import (
     SCHEMA_CACHE,
@@ -151,13 +152,14 @@ def get_or_create_engine(conn_str: str):
     return _get_or_create_engine_impl(conn_str, vanna_agent=vanna, create_engine_fn=create_engine)
 
 
-def get_schema_meta(engine, user_query: str = "", db_url: str = None):
+def get_schema_meta(engine, user_query: str = "", db_url: str = None, force_refresh: bool = False):
     return _get_schema_meta_impl(
         engine,
         user_query=user_query,
         db_url=db_url,
         vanna_agent=vanna,
         threshold=HYBRID_RAG_TABLE_THRESHOLD,
+        force_refresh=force_refresh,
     )
 
 
@@ -239,15 +241,15 @@ def handle_request(message):
                 final_response["status"] = "ERROR"
                 final_response["errorMessage"] = "Gerçek bağlantı kurulamadı (ODBC/TCP Hatası veya Sunucu Yanıt Vermedi)."
             else:
-                # Baglanti aninda semayi (ve >25 tabloysa ChromaDB'yi) onbellege al
-                get_schema_meta(target_engine, db_url=target_url)
+                # Baglanti aninda semayi (ve >25 tabloysa ChromaDB'yi) zorla tazele
+                get_schema_meta(target_engine, db_url=target_url, force_refresh=True)
                 cache_key = target_url or str(getattr(target_engine, 'url', 'default'))
                 with schema_lock:
                     cached_tables = (SCHEMA_CACHE.get(cache_key) or {}).get("tables") or {}
                 suggestions = generate_schema_suggestions(cached_tables)
                 final_response["status"] = "SUCCESS"
                 final_response["resultData"] = suggestions
-                final_response["answer"] = "✅ Veritabanı profili hazır ve teste bağlandı."
+                final_response["answer"] = "Veritabanı profili hazır ve teste bağlandı."
             r.publish(RESPONSE_CHANNEL, json.dumps(final_response, default=str))
             return
 
