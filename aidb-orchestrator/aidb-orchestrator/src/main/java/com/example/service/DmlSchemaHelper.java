@@ -41,9 +41,15 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Types;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
+import java.time.temporal.ChronoField;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -464,7 +470,7 @@ public class DmlSchemaHelper {
                 } else if (value instanceof java.util.Date) {
                     ps.setTimestamp(index, new java.sql.Timestamp(((java.util.Date) value).getTime()));
                 } else {
-                    LocalDateTime ldt = parseFlexibleDateTime(rawStr);
+                    LocalDateTime ldt = coerceToLocalDateTime(value);
                     if (ldt != null) {
                         ps.setTimestamp(index, java.sql.Timestamp.valueOf(ldt));
                     } else {
@@ -483,7 +489,7 @@ public class DmlSchemaHelper {
                         ps.setDate(index, new java.sql.Date(((java.sql.Timestamp) value).getTime()));
                     }
                 } else {
-                    LocalDateTime ldt = parseFlexibleDateTime(rawStr);
+                    LocalDateTime ldt = coerceToLocalDateTime(value);
                     if (ldt != null) {
                         // Oracle DATE sutunlari saat bilgisi de tasidigi icin java.sql.Timestamp ORA-01861'i kesin onler
                         if ("oracle".equalsIgnoreCase(dbType)) {
@@ -554,15 +560,79 @@ public class DmlSchemaHelper {
         }
     }
 
+    private static final DateTimeFormatter FLEX_SPACE_TS_FORMATTER = new DateTimeFormatterBuilder()
+            .appendPattern("yyyy-MM-dd HH:mm:ss")
+            .optionalStart()
+            .appendFraction(ChronoField.NANO_OF_SECOND, 1, 9, true)
+            .optionalEnd()
+            .toFormatter();
+
+    private static final DateTimeFormatter FLEX_ISO_TS_FORMATTER = new DateTimeFormatterBuilder()
+            .appendPattern("yyyy-MM-dd'T'HH:mm:ss")
+            .optionalStart()
+            .appendFraction(ChronoField.NANO_OF_SECOND, 1, 9, true)
+            .optionalEnd()
+            .toFormatter();
+
+    @SuppressWarnings("unchecked")
+    static LocalDateTime coerceToLocalDateTime(Object value) {
+        if (value == null) return null;
+        if (value instanceof LocalDateTime) return (LocalDateTime) value;
+        if (value instanceof LocalDate) return ((LocalDate) value).atStartOfDay();
+        if (value instanceof OffsetDateTime) return ((OffsetDateTime) value).toLocalDateTime();
+        if (value instanceof ZonedDateTime) return ((ZonedDateTime) value).toLocalDateTime();
+        if (value instanceof java.sql.Timestamp) return ((java.sql.Timestamp) value).toLocalDateTime();
+        if (value instanceof java.sql.Date) return ((java.sql.Date) value).toLocalDate().atStartOfDay();
+        if (value instanceof Number) {
+            return LocalDateTime.ofInstant(Instant.ofEpochMilli(((Number) value).longValue()), ZoneId.systemDefault());
+        }
+        // Legacy MySQL LocalDateTime serialized by Jackson as Map ({year, monthValue, dayOfMonth, ...})
+        if (value instanceof Map) {
+            Map<String, Object> m = (Map<String, Object>) value;
+            Object yObj = m.get("year");
+            Object moObj = m.get("monthValue");
+            Object dObj = m.get("dayOfMonth");
+            if (yObj instanceof Number && moObj instanceof Number && dObj instanceof Number) {
+                int hour = m.get("hour") instanceof Number ? ((Number) m.get("hour")).intValue() : 0;
+                int min = m.get("minute") instanceof Number ? ((Number) m.get("minute")).intValue() : 0;
+                int sec = m.get("second") instanceof Number ? ((Number) m.get("second")).intValue() : 0;
+                int nano = m.get("nano") instanceof Number ? ((Number) m.get("nano")).intValue() : 0;
+                return LocalDateTime.of(((Number) yObj).intValue(), ((Number) moObj).intValue(),
+                        ((Number) dObj).intValue(), hour, min, sec, nano);
+            }
+        }
+        // Legacy Jackson array format [year, month, day, hour, minute, second, nano]
+        if (value instanceof List) {
+            List<?> l = (List<?>) value;
+            if (l.size() >= 3 && l.get(0) instanceof Number && l.get(1) instanceof Number && l.get(2) instanceof Number) {
+                int hour = l.size() > 3 && l.get(3) instanceof Number ? ((Number) l.get(3)).intValue() : 0;
+                int min = l.size() > 4 && l.get(4) instanceof Number ? ((Number) l.get(4)).intValue() : 0;
+                int sec = l.size() > 5 && l.get(5) instanceof Number ? ((Number) l.get(5)).intValue() : 0;
+                int nano = l.size() > 6 && l.get(6) instanceof Number ? ((Number) l.get(6)).intValue() : 0;
+                return LocalDateTime.of(((Number) l.get(0)).intValue(), ((Number) l.get(1)).intValue(),
+                        ((Number) l.get(2)).intValue(), hour, min, sec, nano);
+            }
+        }
+        return parseFlexibleDateTime(String.valueOf(value));
+    }
+
     static LocalDateTime parseFlexibleDateTime(String input) {
         if (input == null) return null;
         // "17 / 12 / 2026 14:30" gibi OCR bosluklarini normalize et
         String s = input.trim()
                 .replaceAll("\\s*/\\s*", "/")
-                .replaceAll("\\s*\\.\\s*", ".")
-                .replace('T', ' ');
+                .replaceAll("\\s*\\.\\s*", ".");
         // Sonundaki Z veya timezone offset varsa temizle
         s = s.replaceAll("(?:Z|[+-]\\d{2}:?\\d{2})$", "").trim();
+
+        // 1) Kesirli saniyeli ISO / PostgreSQL / MySQL timestamp formatlari (ms / us / ns)
+        try {
+            return LocalDateTime.parse(s, FLEX_ISO_TS_FORMATTER);
+        } catch (Exception ignored) {}
+        String spaced = s.replace('T', ' ');
+        try {
+            return LocalDateTime.parse(spaced, FLEX_SPACE_TS_FORMATTER);
+        } catch (Exception ignored) {}
 
         List<DateTimeFormatter> dtFormats = Arrays.asList(
                 DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"),
@@ -576,7 +646,7 @@ public class DmlSchemaHelper {
         );
         for (DateTimeFormatter fmt : dtFormats) {
             try {
-                return LocalDateTime.parse(s, fmt);
+                return LocalDateTime.parse(spaced, fmt);
             } catch (Exception ignored) {}
         }
 
@@ -588,7 +658,7 @@ public class DmlSchemaHelper {
         );
         for (DateTimeFormatter fmt : dFormats) {
             try {
-                return LocalDate.parse(s, fmt).atStartOfDay();
+                return LocalDate.parse(spaced, fmt).atStartOfDay();
             } catch (Exception ignored) {}
         }
         return null;
@@ -720,6 +790,21 @@ public class DmlSchemaHelper {
         }
     }
 
+    private static Object normalizeSnapshotValue(Object val) {
+        if (val == null) return null;
+        if (val instanceof java.sql.Timestamp) {
+            return ((java.sql.Timestamp) val).toLocalDateTime().toString();
+        }
+        if (val instanceof java.sql.Date) {
+            return ((java.sql.Date) val).toLocalDate().toString();
+        }
+        if (val instanceof LocalDateTime || val instanceof LocalDate
+                || val instanceof OffsetDateTime || val instanceof ZonedDateTime) {
+            return val.toString();
+        }
+        return val;
+    }
+
     List<Map<String, Object>> executeSelectQuery(Connection conn, String selectSql) throws SQLException {
         List<Map<String, Object>> rows = new ArrayList<>();
         try (java.sql.Statement stmt = conn.createStatement();
@@ -730,7 +815,7 @@ public class DmlSchemaHelper {
                 Map<String, Object> row = new LinkedHashMap<>();
                 for (int i = 1; i <= colCount; i++) {
                     String colLabel = meta.getColumnLabel(i);
-                    row.put(colLabel, rs.getObject(i));
+                    row.put(colLabel, normalizeSnapshotValue(rs.getObject(i)));
                 }
                 rows.add(row);
             }
