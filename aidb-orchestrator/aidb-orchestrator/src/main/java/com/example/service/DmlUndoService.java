@@ -273,6 +273,7 @@ public class DmlUndoService {
                            List<Map<String, Object>> beforeRows) throws SQLException {
         int restored = 0;
         String formattedTable = strategy.formatTableName(tableName);
+        DmlSchemaHelper.TableSchemaMeta tableMeta = schemaHelper.inspectTableSchemaMeta(conn, strategy, tableName);
 
         for (Map<String, Object> row : beforeRows) {
             if (row.isEmpty()) continue;
@@ -290,7 +291,9 @@ public class DmlUndoService {
             String insertSql = "INSERT INTO " + formattedTable + " (" + colList + ") VALUES (" + placeholders + ")";
             try (PreparedStatement ps = conn.prepareStatement(insertSql)) {
                 for (int i = 0; i < cols.size(); i++) {
-                    ps.setObject(i + 1, row.get(cols.get(i)));
+                    String col = cols.get(i);
+                    Integer sqlType = tableMeta != null ? tableMeta.columnTypes.get(col.toLowerCase()) : null;
+                    schemaHelper.bindTypedParameter(ps, i + 1, row.get(col), sqlType, strategy.getDbType());
                 }
                 restored += ps.executeUpdate();
             }
@@ -303,6 +306,7 @@ public class DmlUndoService {
         if (beforeRows.isEmpty()) return 0;
 
         List<String> pkCols = schemaHelper.resolvePrimaryKeys(conn, tableName, beforeRows.get(0));
+        DmlSchemaHelper.TableSchemaMeta tableMeta = schemaHelper.inspectTableSchemaMeta(conn, strategy, tableName);
         String formattedTable = strategy.formatTableName(tableName);
         int restored = 0;
 
@@ -334,11 +338,13 @@ public class DmlUndoService {
             try (PreparedStatement ps = conn.prepareStatement(sql.toString())) {
                 int idx = 1;
                 for (String col : updateCols) {
-                    ps.setObject(idx++, row.get(col));
+                    Integer sqlType = tableMeta != null ? tableMeta.columnTypes.get(col.toLowerCase()) : null;
+                    schemaHelper.bindTypedParameter(ps, idx++, row.get(col), sqlType, strategy.getDbType());
                 }
                 for (String pk : pkCols) {
                     String matchedKey = findMatchingKey(row, pk);
-                    ps.setObject(idx++, row.get(matchedKey));
+                    Integer sqlType = tableMeta != null ? tableMeta.columnTypes.get(pk.toLowerCase()) : null;
+                    schemaHelper.bindTypedParameter(ps, idx++, row.get(matchedKey), sqlType, strategy.getDbType());
                 }
                 restored += ps.executeUpdate();
             }
