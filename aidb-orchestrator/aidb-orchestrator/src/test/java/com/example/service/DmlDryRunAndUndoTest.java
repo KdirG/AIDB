@@ -728,6 +728,133 @@ public class DmlDryRunAndUndoTest {
         }
     }
 
+    @Test
+    public void batchAutoIncrementInsertConfirmAndUndoRestoresState() throws Exception {
+        try (Connection conn = DriverManager.getConnection(TARGET_DB_URL);
+             Statement st = conn.createStatement()) {
+            st.execute("DROP TABLE IF EXISTS \"AUTO_TRACK\"");
+            st.execute("DROP TABLE IF EXISTS \"AUTO_ALBUM\"");
+            st.execute("CREATE TABLE \"AUTO_ALBUM\" (\"ID\" INT AUTO_INCREMENT PRIMARY KEY, \"TITLE\" VARCHAR(100) NOT NULL)");
+            st.execute("CREATE TABLE \"AUTO_TRACK\" (\"ID\" INT AUTO_INCREMENT PRIMARY KEY, \"NAME\" VARCHAR(100) NOT NULL, \"ALBUM_ID\" INT NOT NULL, FOREIGN KEY (\"ALBUM_ID\") REFERENCES \"AUTO_ALBUM\"(\"ID\"))");
+            st.execute("INSERT INTO \"AUTO_ALBUM\" (\"TITLE\") VALUES ('Existing Album')");
+        }
+
+        DryRunDmlCommand cmd = new DryRunDmlCommand();
+        cmd.setSql(
+                "INSERT INTO \"AUTO_ALBUM\" (\"TITLE\") VALUES ('New Album');\n"
+                + "INSERT INTO \"AUTO_TRACK\" (\"NAME\", \"ALBUM_ID\") VALUES ('Intro Track', (SELECT MAX(\"ID\") FROM \"AUTO_ALBUM\"))"
+        );
+        cmd.setConnectionUrl(TARGET_DB_URL);
+        cmd.setTargetDbType("postgresql");
+
+        Map<String, Object> dryRunRes = dmlDryRunService.dryRun(cmd);
+        assertEquals("DRY_RUN_READY", dryRunRes.get("status"));
+        String token = (String) dryRunRes.get("dryRunToken");
+        assertNotNull(token);
+
+        Map<String, Object> confirmRes = dmlDryRunService.confirm(token, "admin");
+        assertEquals("CONFIRMED", confirmRes.get("status"));
+        assertEquals(2, confirmRes.get("affectedRowCount"));
+        Long auditId = ((Number) confirmRes.get("auditId")).longValue();
+
+        // Verify both rows were inserted
+        try (Connection conn = DriverManager.getConnection(TARGET_DB_URL);
+             Statement st = conn.createStatement()) {
+            try (ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM \"AUTO_ALBUM\"")) {
+                assertTrue(rs.next());
+                assertEquals(2, rs.getInt(1));
+            }
+            try (ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM \"AUTO_TRACK\"")) {
+                assertTrue(rs.next());
+                assertEquals(1, rs.getInt(1));
+            }
+        }
+
+        // 1-Click Undo must delete child AUTO_TRACK first, then parent AUTO_ALBUM
+        Map<String, Object> undoRes = dmlDryRunService.undo(auditId, "admin");
+        assertEquals("UNDONE", undoRes.get("status"));
+        assertEquals(2, undoRes.get("restoredRowCount"));
+
+        try (Connection conn = DriverManager.getConnection(TARGET_DB_URL);
+             Statement st = conn.createStatement()) {
+            try (ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM \"AUTO_ALBUM\"")) {
+                assertTrue(rs.next());
+                assertEquals(1, rs.getInt(1));
+            }
+            try (ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM \"AUTO_TRACK\"")) {
+                assertTrue(rs.next());
+                assertEquals(0, rs.getInt(1));
+            }
+        }
+    }
+
+    @Test
+    public void updateAndDeleteUndoWithMicrosecondTimestampAndLegacyDateMap() throws Exception {
+        // 1) Fractional-second & legacy Map/List parsing checks
+        java.time.LocalDateTime parsedUs = DmlSchemaHelper.parseFlexibleDateTime("2026-12-23T23:54:36.271311");
+        assertNotNull(parsedUs);
+        assertEquals(271311000, parsedUs.getNano());
+
+        java.time.LocalDateTime parsedTz = DmlSchemaHelper.parseFlexibleDateTime("2026-12-23T20:50:18.123+0000");
+        assertNotNull(parsedTz);
+        assertEquals(123000000, parsedTz.getNano());
+
+        Map<String, Object> legacyMap = new java.util.LinkedHashMap<>();
+        legacyMap.put("year", 2026);
+        legacyMap.put("monthValue", 6);
+        legacyMap.put("dayOfMonth", 1);
+        legacyMap.put("hour", 12);
+        legacyMap.put("minute", 30);
+        legacyMap.put("second", 45);
+        legacyMap.put("nano", 0);
+        java.time.LocalDateTime fromMap = DmlSchemaHelper.coerceToLocalDateTime(legacyMap);
+        assertEquals(java.time.LocalDateTime.of(2026, 6, 1, 12, 30, 45), fromMap);
+
+        // 2) End-to-end UPDATE + DELETE 1-Click Undo on a table with TIMESTAMP column
+        try (Connection conn = DriverManager.getConnection(TARGET_DB_URL);
+             Statement st = conn.createStatement()) {
+            st.execute("DROP TABLE IF EXISTS \"TS_EVENTS\"");
+            st.execute("CREATE TABLE \"TS_EVENTS\" (\"ID\" INT PRIMARY KEY, \"STATUS\" VARCHAR(20), \"AMOUNT\" DECIMAL(10,2), \"CREATED_AT\" TIMESTAMP)");
+            st.execute("INSERT INTO \"TS_EVENTS\" VALUES (1, 'PENDING', 100.00, TIMESTAMP '2026-12-23 23:54:36.271311')");
+        }
+
+        // UPDATE -> confirm -> undo
+        DryRunDmlCommand updCmd = new DryRunDmlCommand();
+        updCmd.setSql("UPDATE \"TS_EVENTS\" SET \"STATUS\" = 'ARCHIVED', \"AMOUNT\" = 200.00 WHERE \"ID\" = 1");
+        updCmd.setConnectionUrl(TARGET_DB_URL);
+        updCmd.setTargetDbType("postgresql");
+
+        Map<String, Object> updDry = dmlDryRunService.dryRun(updCmd);
+        Map<String, Object> updConfirm = dmlDryRunService.confirm((String) updDry.get("dryRunToken"), "admin");
+        Long updAuditId = ((Number) updConfirm.get("auditId")).longValue();
+
+        Map<String, Object> updUndo = dmlDryRunService.undo(updAuditId, "admin");
+        assertEquals("UNDONE", updUndo.get("status"));
+        assertEquals(1, updUndo.get("restoredRowCount"));
+
+        // DELETE -> confirm -> undo
+        DryRunDmlCommand delCmd = new DryRunDmlCommand();
+        delCmd.setSql("DELETE FROM \"TS_EVENTS\" WHERE \"ID\" = 1");
+        delCmd.setConnectionUrl(TARGET_DB_URL);
+        delCmd.setTargetDbType("postgresql");
+
+        Map<String, Object> delDry = dmlDryRunService.dryRun(delCmd);
+        Map<String, Object> delConfirm = dmlDryRunService.confirm((String) delDry.get("dryRunToken"), "admin");
+        Long delAuditId = ((Number) delConfirm.get("auditId")).longValue();
+
+        Map<String, Object> delUndo = dmlDryRunService.undo(delAuditId, "admin");
+        assertEquals("UNDONE", delUndo.get("status"));
+        assertEquals(1, delUndo.get("restoredRowCount"));
+
+        try (Connection conn = DriverManager.getConnection(TARGET_DB_URL);
+             Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery("SELECT \"STATUS\", \"CREATED_AT\" FROM \"TS_EVENTS\" WHERE \"ID\" = 1")) {
+            assertTrue(rs.next());
+            assertEquals("PENDING", rs.getString(1));
+            assertEquals(java.sql.Timestamp.valueOf("2026-12-23 23:54:36.271311"), rs.getTimestamp(2));
+        }
+    }
+
     private String loginAndGetToken(String username, String password) throws Exception {
         String body = String.format("{\"username\":\"%s\",\"password\":\"%s\"}", username, password);
         MvcResult result = mockMvc.perform(post("/api/v1/auth/login")
